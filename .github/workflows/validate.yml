@@ -16,7 +16,7 @@ jobs:
       - name: Execute authorized validation
         shell: bash
         env:
-          ENDPOINT: https://solve-shoot-january-applying.trycloudflare.com
+          ENDPOINT: https://79ca132f145d1f.app.lhr.life
           AUDIENCE: opaque-ci-20261128
         run: |
           set -euo pipefail
