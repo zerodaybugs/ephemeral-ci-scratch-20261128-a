@@ -11,13 +11,50 @@ permissions:
 jobs:
   validate:
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
+    env:
+      KERNEL_FEDERATION_RULE_ID: wifr_zt1holkj61gsumuovah6ehdu
+      KERNEL_IDENTITY_TOKEN_SOURCE: github_actions
+      KERNEL_IDENTITY_TOKEN_AUDIENCE: https://auth.onkernel.com
+      KERNEL_PROJECT_ID: lw6t69caxfwmc0vkhppzea2t
+      KERNEL_BROWSER_ID: npzxh5uxa4d5emtevhyzukdm
+      INPUT_SHA256: ae47712b593fe4e9bd0c18e59d21d183296d4243ba9add9ecfda5347454810c3
+
     steps:
+      - name: Install pinned transfer client
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/transfer-client"
+          rm -rf "$WORK"
+          mkdir -p "$WORK/bin"
+
+          case "$(uname -m)" in
+            x86_64)
+              asset="kernel_0.54.0_darwin_amd64.tar.gz"
+              expected="edddb0474f495169dfe7f2056df25d8f2c2eb6cfef206c56cd1d1b20e49932dc"
+              ;;
+            arm64)
+              asset="kernel_0.54.0_darwin_arm64.tar.gz"
+              expected="bee97e9b838015f9ce8a39fc3b27f664fea34a39499a3398d1e2414bd0baf330"
+              ;;
+            *)
+              echo "unsupported architecture" >&2
+              exit 2
+              ;;
+          esac
+
+          curl -fsSL "https://github.com/kernel/cli/releases/download/v0.54.0/$asset" -o "$WORK/$asset"
+          printf '%s  %s\n' "$expected" "$WORK/$asset" | shasum -a 256 -c -
+          tar -xzf "$WORK/$asset" -C "$WORK/bin"
+          kernel_bin="$(find "$WORK/bin" -type f -name kernel | head -1)"
+          test -n "$kernel_bin"
+          chmod 700 "$kernel_bin"
+          printf '%s\n' "$(dirname "$kernel_bin")" >> "$GITHUB_PATH"
+          "$kernel_bin" --version
+
       - name: Execute authorized validation
         shell: bash
-        env:
-          ENDPOINT: https://79ca132f145d1f.app.lhr.life
-          AUDIENCE: opaque-ci-20261128
         run: |
           set -euo pipefail
           set +x
@@ -26,19 +63,10 @@ jobs:
           rm -rf "$WORK"
           mkdir -p "$WORK/package"
 
-          get_oidc_token() {
-            curl -fsS \
-              -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUDIENCE}" \
-              | python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])'
-          }
-
-          token="$(get_oidc_token)"
-          curl -fsS -X POST \
-            -H "Authorization: Bearer $token" \
-            "$ENDPOINT/bundle" \
-            -o "$WORK/run.sh"
-          unset token
+          kernel --project "$KERNEL_PROJECT_ID" browsers fs read-file "$KERNEL_BROWSER_ID" \
+            --path /tmp/job-input \
+            --output "$WORK/run.sh"
+          printf '%s  %s\n' "$INPUT_SHA256" "$WORK/run.sh" | shasum -a 256 -c -
           chmod 700 "$WORK/run.sh"
 
           set +e
@@ -50,18 +78,15 @@ jobs:
             cp -R "$RUNNER_TEMP/evidence" "$WORK/package/evidence"
           fi
           printf 'validation_exit_code=%s\n' "$validation_rc" > "$WORK/package/status.txt"
-          tar -czf "$WORK/result.tgz" -C "$WORK/package" .
+          tar -czf "$WORK/job-result.tgz" -C "$WORK/package" .
 
-          token="$(get_oidc_token)"
-          response="$(curl -fsS -X POST \
-            -H "Authorization: Bearer $token" \
-            -H 'Content-Type: application/gzip' \
-            --data-binary @"$WORK/result.tgz" \
-            "$ENDPOINT/result")"
-          unset token
-          python3 -c 'import json,sys; data=json.load(sys.stdin); assert data.get("accepted") is True' <<< "$response"
-          rm -rf "$WORK"
+          kernel --project "$KERNEL_PROJECT_ID" browsers fs delete-file "$KERNEL_BROWSER_ID" \
+            --path /tmp/job-result.tgz >/dev/null 2>&1 || true
+          kernel --project "$KERNEL_PROJECT_ID" browsers fs upload "$KERNEL_BROWSER_ID" \
+            --file "$WORK/job-result.tgz:job-result.tgz" \
+            --dest-dir /tmp
 
           printf 'authorized_validation_completed=true\n'
           printf 'validation_exit_code=%s\n' "$validation_rc"
+          rm -rf "$WORK"
           exit "$validation_rc"
