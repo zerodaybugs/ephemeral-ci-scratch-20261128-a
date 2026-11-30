@@ -1,0 +1,105 @@
+name: WI IMDS path semantics matrix
+
+on:
+  push:
+    branches:
+      - msrc/wi-imds-path-20261130
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  imds-path-matrix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Query IMDS without exposing credentials
+        shell: bash
+        env:
+          NO_PROXY: 169.254.169.254
+          no_proxy: 169.254.169.254
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import socket
+          import urllib.error
+          import urllib.request
+
+          BASE = "http://169.254.169.254"
+          QUERY = "?api-version=2018-02-01&resource=https%3A%2F%2Fmanagement.azure.com%2F"
+          CASES = [
+              ("instance_baseline", "/metadata/instance?api-version=2021-02-01"),
+              ("canonical", "/metadata/identity/oauth2/token" + QUERY),
+              ("Identity", "/metadata/Identity/oauth2/token" + QUERY),
+              ("IDENTITY", "/metadata/IDENTITY/oauth2/token" + QUERY),
+              ("OAuth2", "/metadata/identity/OAuth2/token" + QUERY),
+              ("OAUTH2", "/metadata/identity/OAUTH2/token" + QUERY),
+              ("Token", "/metadata/identity/oauth2/Token" + QUERY),
+              ("TOKEN", "/metadata/identity/oauth2/TOKEN" + QUERY),
+              ("encoded_oAuth2", "/metadata/identity/%6fAuth2/token" + QUERY),
+              ("metadata_upper", "/METADATA/identity/oauth2/token" + QUERY),
+          ]
+
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+          results = []
+          for name, path in CASES:
+              req = urllib.request.Request(BASE + path, headers={"Metadata": "true"}, method="GET")
+              status = None
+              body = b""
+              headers = {}
+              error_class = None
+              try:
+                  with opener.open(req, timeout=5) as response:
+                      status = response.status
+                      headers = dict(response.headers.items())
+                      body = response.read(2_000_000)
+              except urllib.error.HTTPError as exc:
+                  status = exc.code
+                  headers = dict(exc.headers.items())
+                  body = exc.read(2_000_000)
+              except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
+                  error_class = type(exc).__name__
+
+              parsed = None
+              keys = []
+              error_code = None
+              token_present = False
+              if body:
+                  try:
+                      parsed = json.loads(body.decode("utf-8", "replace"))
+                  except Exception:
+                      parsed = None
+              if isinstance(parsed, dict):
+                  keys = sorted(str(k) for k in parsed.keys())
+                  error_code = parsed.get("error")
+                  token_present = "access_token" in parsed
+
+              # Never print a token, token hash, claims, tenant, client ID, object ID, or raw body.
+              result = {
+                  "case": name,
+                  "request_path": path.split("?", 1)[0],
+                  "status": status,
+                  "error_class": error_class,
+                  "json_keys": keys,
+                  "error_code": error_code,
+                  "token_present": token_present,
+                  "content_type": headers.get("Content-Type") or headers.get("content-type"),
+                  "body_bytes": len(body),
+              }
+              results.append(result)
+              print(json.dumps(result, sort_keys=True))
+
+          with open("imds-path-matrix.json", "w", encoding="utf-8") as f:
+              json.dump(results, f, indent=2, sort_keys=True)
+              f.write("\n")
+          PY
+
+      - name: Upload sanitized matrix
+        uses: actions/upload-artifact@v4
+        with:
+          name: wi-imds-path-matrix-20261130
+          path: imds-path-matrix.json
+          if-no-files-found: error
+          retention-days: 1
