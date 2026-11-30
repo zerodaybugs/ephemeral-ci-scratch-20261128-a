@@ -18,7 +18,6 @@ jobs:
         shell: bash
         env:
           NO_PROXY: 169.254.169.254
-          no_proxy: 169.254.169.254
         run: |
           set -euo pipefail
           python3 - <<'PY'
