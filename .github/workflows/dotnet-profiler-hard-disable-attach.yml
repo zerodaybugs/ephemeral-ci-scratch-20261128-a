@@ -96,10 +96,9 @@ jobs:
 
           @'
           #define NOMINMAX
-          #define UNICODE
-          #define _UNICODE
           #include <windows.h>
           #include <atomic>
+          #include <cassert>
           #include <new>
           #include "profiler.h"
 
@@ -186,7 +185,7 @@ jobs:
               HRESULT STDMETHODCALLTYPE LockServer(BOOL) override { return S_OK; }
           };
 
-          extern "C" __declspec(dllexport) HRESULT STDMETHODCALLTYPE DllGetClassObject(REFCLSID clsid, REFIID iid, void** value)
+          STDAPI DllGetClassObject(REFCLSID clsid, REFIID iid, void** value)
           {
               if (clsid != kProfilerGuid) return CLASS_E_CLASSNOTAVAILABLE;
               auto factory = new (std::nothrow) MarkerFactory();
@@ -195,10 +194,10 @@ jobs:
               factory->Release();
               return result;
           }
-          extern "C" __declspec(dllexport) HRESULT STDMETHODCALLTYPE DllCanUnloadNow() { return S_OK; }
+          STDAPI DllCanUnloadNow() { return S_OK; }
           '@ | Set-Content -Encoding utf8 $markerSource
 
-          $compile = 'call "' + $vcvars + '" && cl.exe /nologo /std:c++20 /EHsc /MD /LD /DWIN32 /D_WINDOWS /DUNICODE /D_UNICODE /I"' + $nativeSource + '" /I"' + $prebuilt + '" "' + (Join-Path $nativeSource 'profiler.cpp') + '" "' + (Join-Path $nativeSource 'guids.cpp') + '" "' + $markerSource + '" /link /OUT:"' + $profilerDll + '" advapi32.lib ole32.lib oleaut32.lib'
+          $compile = 'call "' + $vcvars + '" && cl.exe /nologo /std:c++20 /EHsc /MD /LD /FIcassert /DWIN32 /D_WINDOWS /DUNICODE /D_UNICODE /I"' + $nativeSource + '" /I"' + $prebuilt + '" "' + (Join-Path $nativeSource 'profiler.cpp') + '" "' + (Join-Path $nativeSource 'guids.cpp') + '" "' + $markerSource + '" /link /OUT:"' + $profilerDll + '" /EXPORT:DllGetClassObject /EXPORT:DllCanUnloadNow advapi32.lib ole32.lib oleaut32.lib'
           Run 'native-profiler-build' { cmd.exe /d /s /c $compile } | Out-Null
           if (-not (Test-Path $profilerDll)) { throw 'profiler DLL missing' }
 
