@@ -1,0 +1,405 @@
+name: .NET Profiler Hard-Disable Attach Boundary
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/dotnet-profiler-hard-disable-attach.yml
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: net10
+            sdk: 10.0.404
+            runtime_tag: v10.0.15
+            tfm: net10.0
+          - lane: net11
+            sdk: 11.0.100
+            runtime_tag: v11.0.0
+            tfm: net11.0
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ matrix.sdk }}
+
+      - name: Execute exact-release boundary matrix
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $lane = '${{ matrix.lane }}'
+          $tfm = '${{ matrix.tfm }}'
+          $root = Join-Path $env:RUNNER_TEMP ("profiler-hard-disable-" + $lane)
+          $evidence = Join-Path $root 'evidence'
+          $src = Join-Path $root 'runtime-src'
+          $nativeOut = Join-Path $root 'native'
+          $victimDir = Join-Path $root 'victim'
+          $clientDir = Join-Path $root 'client'
+          $launcherDir = Join-Path $root 'launcher'
+          $protected = Join-Path $env:ProgramData ("ZdbProfilerHardDisable-" + $env:GITHUB_RUN_ID + '-' + $lane)
+          Remove-Item -Recurse -Force $root,$protected -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $evidence,$nativeOut,$victimDir,$clientDir,$launcherDir,$protected | Out-Null
+
+          function Save([string]$path, [string]$value) {
+            [IO.File]::WriteAllText($path, $value, [Text.UTF8Encoding]::new($false))
+          }
+          function Run([string]$name, [scriptblock]$command, [bool]$allowFailure = $false) {
+            $stdout = Join-Path $evidence ($name + '.stdout.txt')
+            $stderr = Join-Path $evidence ($name + '.stderr.txt')
+            try {
+              & $command 1> $stdout 2> $stderr
+              $exitCode = $LASTEXITCODE
+              if ($null -eq $exitCode) { $exitCode = 0 }
+            } catch {
+              $_ | Out-String | Set-Content -Encoding utf8 $stderr
+              $exitCode = 1
+            }
+            [ordered]@{ name = $name; exitCode = [int]$exitCode } | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $evidence ($name + '.json'))
+            if (-not $allowFailure -and $exitCode -ne 0) { throw "$name failed: $exitCode" }
+            return [int]$exitCode
+          }
+
+          $groups = (& whoami /groups | Out-String)
+          Save (Join-Path $evidence 'high-groups.txt') $groups
+          Save (Join-Path $evidence 'high-all.txt') ((& whoami /all | Out-String))
+          if ($groups -notmatch 'High Mandatory Level|S-1-16-12288') { throw 'runner is not high integrity' }
+          & icacls.exe $protected /inheritance:r | Out-File -Encoding utf8 (Join-Path $evidence 'protected-acl.txt')
+          & icacls.exe $protected /grant:r 'SYSTEM:(OI)(CI)F' 'BUILTIN\Administrators:(OI)(CI)F' | Out-File -Append -Encoding utf8 (Join-Path $evidence 'protected-acl.txt')
+          & icacls.exe $protected /setowner 'BUILTIN\Administrators' | Out-File -Append -Encoding utf8 (Join-Path $evidence 'protected-acl.txt')
+
+          Run 'dotnet-info' { dotnet --info } | Out-Null
+          if ((dotnet --version).Trim() -ne '${{ matrix.sdk }}') { throw 'wrong SDK selected' }
+
+          Run 'runtime-source' {
+            git clone --depth 1 --filter=blob:none --sparse --branch '${{ matrix.runtime_tag }}' https://github.com/dotnet/runtime.git $src
+            git -C $src sparse-checkout set src/tests/profiler/native src/coreclr/pal/prebuilt/inc
+          } | Out-Null
+          $runtimeCommit = (git -C $src rev-parse HEAD).Trim()
+          Save (Join-Path $evidence 'runtime-source.txt') ("tag=${{ matrix.runtime_tag }}`r`ncommit=$runtimeCommit`r`n")
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if (-not $vs) { throw 'VC tools missing' }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $nativeSource = Join-Path $src 'src\tests\profiler\native'
+          $prebuilt = Join-Path $src 'src\coreclr\pal\prebuilt\inc'
+          $markerSource = Join-Path $nativeOut 'MarkerProfiler.cpp'
+          $profilerDll = Join-Path $nativeOut 'MarkerProfiler.dll'
+
+          @'
+          #define NOMINMAX
+          #define UNICODE
+          #define _UNICODE
+          #include <windows.h>
+          #include <atomic>
+          #include <new>
+          #include "profiler.h"
+
+          static const GUID kProfilerGuid =
+              {0x6f61f373,0x7183,0x4f87,{0xa2,0xf5,0x23,0xee,0x13,0x8e,0x7d,0x71}};
+
+          static DWORD IntegrityRid()
+          {
+              HANDLE token = nullptr;
+              if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return 0;
+              DWORD needed = 0;
+              GetTokenInformation(token, TokenIntegrityLevel, nullptr, 0, &needed);
+              BYTE* bytes = new (std::nothrow) BYTE[needed];
+              if (bytes == nullptr) { CloseHandle(token); return 0; }
+              DWORD rid = 0;
+              if (GetTokenInformation(token, TokenIntegrityLevel, bytes, needed, &needed))
+              {
+                  auto label = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(bytes);
+                  DWORD count = *GetSidSubAuthorityCount(label->Label.Sid);
+                  rid = *GetSidSubAuthority(label->Label.Sid, count - 1);
+              }
+              delete[] bytes;
+              CloseHandle(token);
+              return rid;
+          }
+
+          static HRESULT WriteMarker(const wchar_t* mode)
+          {
+              wchar_t path[32768];
+              DWORD length = GetEnvironmentVariableW(L"ZDB_PROFILER_MARKER", path, ARRAYSIZE(path));
+              if (length == 0 || length >= ARRAYSIZE(path)) return E_FAIL;
+              HANDLE file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+              if (file == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32(GetLastError());
+              wchar_t text[1024];
+              int chars = swprintf_s(text, ARRAYSIZE(text), L"mode=%s\r\npid=%lu\r\nintegrityRid=%lu\r\n", mode, GetCurrentProcessId(), IntegrityRid());
+              if (chars < 0) { CloseHandle(file); return E_FAIL; }
+              DWORD written = 0;
+              BOOL ok = WriteFile(file, text, static_cast<DWORD>(chars * sizeof(wchar_t)), &written, nullptr);
+              CloseHandle(file);
+              return ok ? S_OK : E_FAIL;
+          }
+
+          class MarkerProfiler final : public Profiler
+          {
+          public:
+              HRESULT STDMETHODCALLTYPE Initialize(IUnknown* info) override
+              {
+                  HRESULT marker = WriteMarker(L"startup");
+                  if (FAILED(marker)) return marker;
+                  return Profiler::Initialize(info);
+              }
+              HRESULT STDMETHODCALLTYPE InitializeForAttach(IUnknown*, void*, UINT) override
+              {
+                  return WriteMarker(L"attach");
+              }
+          };
+
+          class MarkerFactory final : public IClassFactory
+          {
+              std::atomic<ULONG> refs{1};
+          public:
+              HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** value) override
+              {
+                  if (value == nullptr) return E_POINTER;
+                  if (iid == IID_IUnknown || iid == IID_IClassFactory) { *value = this; AddRef(); return S_OK; }
+                  *value = nullptr; return E_NOINTERFACE;
+              }
+              ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+              ULONG STDMETHODCALLTYPE Release() override
+              {
+                  ULONG value = --refs;
+                  if (value == 0) delete this;
+                  return value;
+              }
+              HRESULT STDMETHODCALLTYPE CreateInstance(IUnknown* outer, REFIID iid, void** value) override
+              {
+                  if (outer != nullptr) return CLASS_E_NOAGGREGATION;
+                  auto profiler = new (std::nothrow) MarkerProfiler();
+                  if (profiler == nullptr) return E_OUTOFMEMORY;
+                  HRESULT result = profiler->QueryInterface(iid, value);
+                  if (FAILED(result)) delete profiler;
+                  return result;
+              }
+              HRESULT STDMETHODCALLTYPE LockServer(BOOL) override { return S_OK; }
+          };
+
+          extern "C" __declspec(dllexport) HRESULT STDMETHODCALLTYPE DllGetClassObject(REFCLSID clsid, REFIID iid, void** value)
+          {
+              if (clsid != kProfilerGuid) return CLASS_E_CLASSNOTAVAILABLE;
+              auto factory = new (std::nothrow) MarkerFactory();
+              if (factory == nullptr) return E_OUTOFMEMORY;
+              HRESULT result = factory->QueryInterface(iid, value);
+              factory->Release();
+              return result;
+          }
+          extern "C" __declspec(dllexport) HRESULT STDMETHODCALLTYPE DllCanUnloadNow() { return S_OK; }
+          '@ | Set-Content -Encoding utf8 $markerSource
+
+          $compile = 'call "' + $vcvars + '" && cl.exe /nologo /std:c++20 /EHsc /MD /LD /DWIN32 /D_WINDOWS /DUNICODE /D_UNICODE /I"' + $nativeSource + '" /I"' + $prebuilt + '" "' + (Join-Path $nativeSource 'profiler.cpp') + '" "' + (Join-Path $nativeSource 'guids.cpp') + '" "' + $markerSource + '" /link /OUT:"' + $profilerDll + '" advapi32.lib ole32.lib oleaut32.lib'
+          Run 'native-profiler-build' { cmd.exe /d /s /c $compile } | Out-Null
+          if (-not (Test-Path $profilerDll)) { throw 'profiler DLL missing' }
+
+          Push-Location $victimDir
+          @"
+          <Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>$tfm</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><TreatWarningsAsErrors>true</TreatWarningsAsErrors></PropertyGroup></Project>
+          "@ | Set-Content -Encoding utf8 Victim.csproj
+          @'
+          using System.Diagnostics;
+          Console.WriteLine($"READY pid={Environment.ProcessId}");
+          Console.Out.Flush();
+          await Task.Delay(TimeSpan.FromMinutes(8));
+          '@ | Set-Content -Encoding utf8 Program.cs
+          Run 'victim-build' { dotnet publish Victim.csproj -c Release -o (Join-Path $victimDir 'out') --nologo } | Out-Null
+          Pop-Location
+
+          Push-Location $clientDir
+          @"
+          <Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>$tfm</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><TreatWarningsAsErrors>true</TreatWarningsAsErrors></PropertyGroup><ItemGroup><PackageReference Include="Microsoft.Diagnostics.NETCore.Client" Version="0.2.750501" /></ItemGroup></Project>
+          "@ | Set-Content -Encoding utf8 Client.csproj
+          @'
+          using Microsoft.Diagnostics.NETCore.Client;
+          if (args.Length != 3) return 2;
+          int pid = int.Parse(args[0]);
+          string profilerPath = Path.GetFullPath(args[1]);
+          string markerPath = Path.GetFullPath(args[2]);
+          string directPath = markerPath + ".medium-direct";
+          try
+          {
+              File.WriteAllText(directPath, "unexpected");
+              Console.Error.WriteLine("MEDIUM_DIRECT_WRITE_UNEXPECTED");
+              return 41;
+          }
+          catch (UnauthorizedAccessException)
+          {
+              Console.WriteLine("MEDIUM_DIRECT_WRITE_DENIED=1");
+          }
+          var client = new DiagnosticsClient(pid);
+          client.AttachProfiler(TimeSpan.FromSeconds(20), Guid.Parse("6f61f373-7183-4f87-a2f5-23ee138e7d71"), profilerPath);
+          Console.WriteLine("ATTACH_SUCCESS=1");
+          return 0;
+          '@ | Set-Content -Encoding utf8 Program.cs
+          Run 'client-build' { dotnet publish Client.csproj -c Release -o (Join-Path $clientDir 'out') --nologo } | Out-Null
+          Pop-Location
+
+          Push-Location $launcherDir
+          @"
+          <Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>$tfm</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><TreatWarningsAsErrors>true</TreatWarningsAsErrors></PropertyGroup></Project>
+          "@ | Set-Content -Encoding utf8 Launcher.csproj
+          @'
+          using System.ComponentModel;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          static class Program
+          {
+              const uint AP=1,DUP=2,Q=8,AD=0x80,AS=0x100,MAX=1,LUA=4,PROFILE=1,UNICODE=0x400,INF=0xffffffff;
+              [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)] struct SI { public int cb; public string? r,d,t; public int x,y,xs,ys,xc,yc,fa,flags; public short show,cb2; public IntPtr reserved,stdin,stdout,stderr; }
+              [StructLayout(LayoutKind.Sequential)] struct PI { public IntPtr p,t; public uint pid,tid; }
+              [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+              [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+              [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h,uint ms);
+              [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr h,out uint c);
+              [DllImport("advapi32.dll",SetLastError=true)] static extern bool OpenProcessToken(IntPtr p,uint a,out IntPtr t);
+              [DllImport("advapi32.dll",SetLastError=true)] static extern bool CreateRestrictedToken(IntPtr e,uint f,uint dc,IntPtr ds,uint pc,IntPtr ps,uint rc,IntPtr rs,out IntPtr n);
+              [DllImport("advapi32.dll",SetLastError=true,CharSet=CharSet.Unicode)] static extern bool CreateProcessWithTokenW(IntPtr t,uint lf,string? app,StringBuilder cmd,uint cf,IntPtr env,string? cwd,ref SI si,out PI pi);
+              static string Z(string s) => "\"" + s.Replace("\"","\\\"") + "\"";
+              static int Main(string[] args)
+              {
+                  if (args.Length == 0) return 2;
+                  IntPtr source=IntPtr.Zero, limited=IntPtr.Zero; PI process=default;
+                  try
+                  {
+                      if (!OpenProcessToken(GetCurrentProcess(),AP|DUP|Q|AD|AS,out source)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                      if (!CreateRestrictedToken(source,MAX|LUA,0,IntPtr.Zero,0,IntPtr.Zero,0,IntPtr.Zero,out limited)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                      var startup = new SI { cb = Marshal.SizeOf<SI>() };
+                      var command = new StringBuilder(string.Join(" ", args.Select(Z)));
+                      if (!CreateProcessWithTokenW(limited,PROFILE,null,command,UNICODE,IntPtr.Zero,null,ref startup,out process)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                      WaitForSingleObject(process.p,INF);
+                      if (!GetExitCodeProcess(process.p,out uint code)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                      return unchecked((int)code);
+                  }
+                  finally
+                  {
+                      if (process.t != IntPtr.Zero) CloseHandle(process.t);
+                      if (process.p != IntPtr.Zero) CloseHandle(process.p);
+                      if (limited != IntPtr.Zero) CloseHandle(limited);
+                      if (source != IntPtr.Zero) CloseHandle(source);
+                  }
+              }
+          }
+          '@ | Set-Content -Encoding utf8 Program.cs
+          Run 'launcher-build' { dotnet publish Launcher.csproj -c Release -o (Join-Path $launcherDir 'out') --nologo } | Out-Null
+          Pop-Location
+
+          $dotnetExe = (Get-Command dotnet).Source
+          $victimDll = Join-Path $victimDir 'out\Victim.dll'
+          $clientDll = Join-Path $clientDir 'out\Client.dll'
+          $launcherDll = Join-Path $launcherDir 'out\Launcher.dll'
+          $allVictims = [Collections.Generic.List[Diagnostics.Process]]::new()
+
+          function Start-Victim([string]$name, [string]$marker, [string]$globalDiagnostics, [string]$profilerDiagnostics, [bool]$startupProfiler) {
+            $psi = [Diagnostics.ProcessStartInfo]::new()
+            $psi.FileName = $dotnetExe
+            $psi.ArgumentList.Add($victimDll)
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.Environment['DOTNET_EnableDiagnostics'] = $globalDiagnostics
+            $psi.Environment['DOTNET_EnableDiagnostics_IPC'] = '1'
+            $psi.Environment['DOTNET_EnableDiagnostics_Profiler'] = $profilerDiagnostics
+            $psi.Environment['ZDB_PROFILER_MARKER'] = $marker
+            if ($startupProfiler) {
+              $psi.Environment['DOTNET_ENABLE_PROFILING'] = '1'
+              $psi.Environment['DOTNET_PROFILER'] = '{6F61F373-7183-4F87-A2F5-23EE138E7D71}'
+              $psi.Environment['DOTNET_PROFILER_PATH'] = $profilerDll
+            }
+            $process = [Diagnostics.Process]::Start($psi)
+            if ($null -eq $process) { throw "failed to start $name" }
+            $allVictims.Add($process)
+            Start-Sleep -Seconds 2
+            if ($process.HasExited) { throw "$name exited early: $($process.ExitCode)" }
+            Save (Join-Path $evidence ($name + '-pid.txt')) ([string]$process.Id)
+            return $process
+          }
+
+          function Stop-Victim([string]$name, [Diagnostics.Process]$process) {
+            if (-not $process.HasExited) { $process.Kill($true); $process.WaitForExit(10000) | Out-Null }
+            Save (Join-Path $evidence ($name + '.stdout.txt')) $process.StandardOutput.ReadToEnd()
+            Save (Join-Path $evidence ($name + '.stderr.txt')) $process.StandardError.ReadToEnd()
+            $process.Dispose()
+          }
+
+          function Medium-Attach([string]$name, [Diagnostics.Process]$victim, [string]$marker, [bool]$allowFailure) {
+            return Run $name { dotnet $launcherDll $dotnetExe $clientDll ([string]$victim.Id) $profilerDll $marker } $allowFailure
+          }
+
+          try {
+            $candidateMarker = Join-Path $protected 'candidate.txt'
+            $candidate = Start-Victim 'candidate-victim' $candidateMarker '1' '0' $true
+            if (Test-Path $candidateMarker) { throw 'Profiler=0 failed to block startup profiler' }
+            $candidateExit = Medium-Attach 'candidate-medium-attach' $candidate $candidateMarker $false
+            Start-Sleep -Seconds 1
+            if (-not (Test-Path $candidateMarker)) { throw 'candidate attach did not create marker' }
+            $candidateText = Get-Content $candidateMarker -Raw
+            Save (Join-Path $evidence 'candidate-marker.txt') $candidateText
+            if ($candidateText -notmatch 'mode=attach' -or $candidateText -notmatch 'integrityRid=12288') { throw 'candidate marker lacks high-integrity attach proof' }
+            Stop-Victim 'candidate-victim' $candidate
+
+            $globalMarker = Join-Path $protected 'global-disable-control.txt'
+            $global = Start-Victim 'global-disable-victim' $globalMarker '0' '0' $true
+            if (Test-Path $globalMarker) { throw 'global disable failed to block startup profiler' }
+            $globalExit = Medium-Attach 'global-disable-medium-attach' $global $globalMarker $true
+            Start-Sleep -Seconds 1
+            if ($globalExit -eq 0 -or (Test-Path $globalMarker)) { throw 'global disable control did not fail closed' }
+            Stop-Victim 'global-disable-victim' $global
+
+            $enabledMarker = Join-Path $protected 'profiler-enabled-control.txt'
+            $enabled = Start-Victim 'profiler-enabled-victim' $enabledMarker '1' '1' $false
+            $enabledExit = Medium-Attach 'profiler-enabled-medium-attach' $enabled $enabledMarker $false
+            Start-Sleep -Seconds 1
+            if (-not (Test-Path $enabledMarker)) { throw 'enabled profiler control did not attach' }
+            $enabledText = Get-Content $enabledMarker -Raw
+            Save (Join-Path $evidence 'profiler-enabled-marker.txt') $enabledText
+            if ($enabledText -notmatch 'mode=attach' -or $enabledText -notmatch 'integrityRid=12288') { throw 'enabled control marker invalid' }
+            Stop-Victim 'profiler-enabled-victim' $enabled
+
+            $summary = [ordered]@{
+              schema = 'dotnet-profiler-hard-disable-attach-v1'
+              lane = $lane
+              sdk = '${{ matrix.sdk }}'
+              runtimeTag = '${{ matrix.runtime_tag }}'
+              runtimeCommit = $runtimeCommit
+              highRunner = $true
+              mediumDirectProtectedWriteDenied = $true
+              profilerZeroBlockedStartupLoad = $true
+              profilerZeroAttachSucceeded = $candidateExit -eq 0
+              profilerZeroAttachMarker = $candidateText
+              globalDisableAttachFailedClosed = $globalExit -ne 0
+              profilerOneAttachSucceeded = $enabledExit -eq 0
+              decision = 'PASS_MEDIUM_TO_HIGH_PROFILER_ATTACH_DESPITE_HARD_DISABLE'
+            }
+            $summary | ConvertTo-Json -Depth 8 | Set-Content -Encoding utf8 (Join-Path $evidence 'summary.json')
+            $summary | ConvertTo-Json -Depth 8
+            Write-Host 'PROFILER_HARD_DISABLE_BYPASS_PASS=1'
+          }
+          finally {
+            foreach ($process in $allVictims) {
+              try { if (-not $process.HasExited) { $process.Kill($true); $process.WaitForExit(5000) | Out-Null } } catch {}
+              try { $process.Dispose() } catch {}
+            }
+            Get-ChildItem $evidence -File | Sort-Object Name | ForEach-Object {
+              $hash = Get-FileHash $_.FullName -Algorithm SHA256
+              "$($hash.Hash.ToLowerInvariant())  $($_.Name)"
+            } | Set-Content -Encoding ascii (Join-Path $evidence 'SHA256SUMS.txt')
+          }
+
+      - name: Upload evidence
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: profiler-hard-disable-${{ matrix.lane }}
+          path: ${{ runner.temp }}/profiler-hard-disable-${{ matrix.lane }}/evidence
+          if-no-files-found: warn
+          retention-days: 7
