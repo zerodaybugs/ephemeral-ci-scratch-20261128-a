@@ -47,6 +47,9 @@ jobs:
           $protected = Join-Path $env:ProgramData ("ZdbProfilerHardDisable-" + $env:GITHUB_RUN_ID + '-' + $lane)
           Remove-Item -Recurse -Force $root,$protected -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $evidence,$nativeOut,$victimDir,$clientDir,$launcherDir,$protected | Out-Null
+          [ordered]@{ sdk = [ordered]@{ version = '${{ matrix.sdk }}'; rollForward = 'disable'; allowPrerelease = $false } } |
+            ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 (Join-Path $root 'global.json')
+          Push-Location $root
 
           function Save([string]$path, [string]$value) {
             [IO.File]::WriteAllText($path, $value, [Text.UTF8Encoding]::new($false))
@@ -259,6 +262,7 @@ jobs:
               [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
               [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
               [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h,uint ms);
+              [DllImport("kernel32.dll",SetLastError=true)] static extern bool TerminateProcess(IntPtr h,uint code);
               [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr h,out uint c);
               [DllImport("advapi32.dll",SetLastError=true)] static extern bool OpenProcessToken(IntPtr p,uint a,out IntPtr t);
               [DllImport("advapi32.dll",SetLastError=true)] static extern bool CreateRestrictedToken(IntPtr e,uint f,uint dc,IntPtr ds,uint pc,IntPtr ps,uint rc,IntPtr rs,out IntPtr n);
@@ -275,7 +279,9 @@ jobs:
                       var startup = new SI { cb = Marshal.SizeOf<SI>() };
                       var command = new StringBuilder(string.Join(" ", args.Select(Z)));
                       if (!CreateProcessWithTokenW(limited,PROFILE,null,command,UNICODE,IntPtr.Zero,null,ref startup,out process)) throw new Win32Exception(Marshal.GetLastWin32Error());
-                      WaitForSingleObject(process.p,INF);
+                      uint wait = WaitForSingleObject(process.p,60000);
+                      if (wait == 258) { TerminateProcess(process.p,124); WaitForSingleObject(process.p,5000); return 124; }
+                      if (wait != 0) throw new Win32Exception(Marshal.GetLastWin32Error());
                       if (!GetExitCodeProcess(process.p,out uint code)) throw new Win32Exception(Marshal.GetLastWin32Error());
                       return unchecked((int)code);
                   }
@@ -392,6 +398,7 @@ jobs:
               $hash = Get-FileHash $_.FullName -Algorithm SHA256
               "$($hash.Hash.ToLowerInvariant())  $($_.Name)"
             } | Set-Content -Encoding ascii (Join-Path $evidence 'SHA256SUMS.txt')
+            Pop-Location
           }
 
       - name: Upload evidence
