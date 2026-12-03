@@ -1,0 +1,67 @@
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+
+static class Native
+{
+    internal const int TokenIntegrityLevel = 25;
+    internal const uint TokenQuery = 0x0008;
+
+    [DllImport("kernel32.dll")]
+    internal static extern IntPtr GetCurrentProcess();
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    internal static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    internal static extern bool GetTokenInformation(
+        IntPtr token,
+        int tokenInformationClass,
+        IntPtr tokenInformation,
+        int tokenInformationLength,
+        out int returnLength);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    internal static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    internal static extern IntPtr GetSidSubAuthority(IntPtr sid, uint subAuthority);
+
+    [DllImport("kernel32.dll")]
+    internal static extern bool CloseHandle(IntPtr handle);
+}
+
+static uint IntegrityRid()
+{
+    if (!Native.OpenProcessToken(Native.GetCurrentProcess(), Native.TokenQuery, out IntPtr token))
+        throw new Win32Exception(Marshal.GetLastWin32Error());
+    try
+    {
+        Native.GetTokenInformation(token, Native.TokenIntegrityLevel, IntPtr.Zero, 0, out int needed);
+        IntPtr buffer = Marshal.AllocHGlobal(needed);
+        try
+        {
+            if (!Native.GetTokenInformation(token, Native.TokenIntegrityLevel, buffer, needed, out _))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            IntPtr sid = Marshal.ReadIntPtr(buffer);
+            byte count = Marshal.ReadByte(Native.GetSidSubAuthorityCount(sid));
+            return unchecked((uint)Marshal.ReadInt32(Native.GetSidSubAuthority(sid, (uint)(count - 1))));
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+    finally
+    {
+        Native.CloseHandle(token);
+    }
+}
+
+string markerDir = Environment.GetEnvironmentVariable("ZDB_PROFILER_MARKER_DIR")
+    ?? throw new InvalidOperationException("missing marker dir");
+string identity = $"pid={Environment.ProcessId}\r\nuser={WindowsIdentity.GetCurrent().Name}\r\nintegrityRid={IntegrityRid()}\r\n";
+File.WriteAllText(Path.Combine(markerDir, "victim-identity.txt"), identity);
+Console.WriteLine("READY " + identity.Replace("\r\n", " "));
+Console.Out.Flush();
+await Task.Delay(TimeSpan.FromMinutes(8));
