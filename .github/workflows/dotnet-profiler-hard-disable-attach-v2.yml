@@ -1,0 +1,50 @@
+name: .NET Profiler Hard-Disable Attach Boundary v2
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/dotnet-profiler-hard-disable-attach-v2.yml
+      - labs/profiler-hard-disable/bootstrap-v2.ps1
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: net10
+            sdk: 10.0.404
+            runtime_tag: v10.0.15
+            tfm: net10.0
+          - lane: net11
+            sdk: 11.0.100
+            runtime_tag: v11.0.0
+            tfm: net11.0
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ matrix.sdk }}
+      - name: Execute exact-release boundary matrix v2
+        shell: pwsh
+        run: >-
+          ./labs/profiler-hard-disable/bootstrap-v2.ps1
+          -Lane '${{ matrix.lane }}'
+          -Sdk '${{ matrix.sdk }}'
+          -RuntimeTag '${{ matrix.runtime_tag }}'
+          -Tfm '${{ matrix.tfm }}'
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: profiler-hard-disable-v2-${{ matrix.lane }}
+          path: ${{ runner.temp }}/profiler-hard-disable-v2-${{ matrix.lane }}/evidence
+          if-no-files-found: warn
+          retention-days: 7
