@@ -17,10 +17,18 @@ if (-not $text.Contains($needle)) {
 }
 [IO.File]::WriteAllText($patched, $text.Replace($needle, $replacement), [Text.UTF8Encoding]::new($false))
 
+$oldNuGetAudit = $env:NuGetAudit
+$env:NuGetAudit = 'false'
 try {
     & $patched -Lane $Lane -Sdk $Sdk -RuntimeTag $RuntimeTag -Tfm $Tfm
     exit $LASTEXITCODE
 }
 finally {
+    if ($null -eq $oldNuGetAudit) {
+        Remove-Item Env:\NuGetAudit -ErrorAction SilentlyContinue
+    }
+    else {
+        $env:NuGetAudit = $oldNuGetAudit
+    }
     Remove-Item $patched -Force -ErrorAction SilentlyContinue
 }
