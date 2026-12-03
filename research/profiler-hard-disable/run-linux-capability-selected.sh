@@ -45,6 +45,16 @@ native_root="$src/src/native"
         "native include root",
     ),
     (
+        '''g++ -std=c++20 -fPIC -shared -pthread -ldl -DSOS_INCLUDE \\
+''',
+        '''g++ -std=c++20 -fPIC -shared -pthread -ldl -DSOS_INCLUDE \\
+  -DHOST_AMD64 -DHOST_64BIT -DTARGET_AMD64 -DTARGET_64BIT \\
+  -DHOST_UNIX -DTARGET_UNIX -DPLATFORM_UNIX -DFEATURE_PAL -DPAL_STDCPP_COMPAT \\
+''',
+        1,
+        "Linux x64 CoreCLR compile definitions",
+    ),
+    (
         '''  -I"$native_src" -I"$prebuilt" -I"$pal_rt" -I"$pal_inc" -I"$coreclr_inc" \\
 ''',
         '''  -I"$native_src" -I"$prebuilt" -I"$pal_rt" -I"$pal_inc" -I"$coreclr_inc" -I"$native_root" \\
