@@ -1,4 +1,4 @@
-name: .NET Profiler Hard-Disable Attach Boundary v2
+name: .NET Profiler Hard-Disable Attach Boundary v3
 
 on:
   push:
@@ -35,10 +35,10 @@ jobs:
         with:
           dotnet-version: ${{ matrix.sdk }}
 
-      - name: Execute exact-release boundary matrix
+      - name: Execute exact-release strict boundary matrix
         shell: pwsh
         run: >-
-          ./research/profiler-hard-disable/run.ps1
+          ./research/profiler-hard-disable/run-v3-selected.ps1
           -Lane '${{ matrix.lane }}'
           -Sdk '${{ matrix.sdk }}'
           -RuntimeTag '${{ matrix.runtime_tag }}'
@@ -48,7 +48,7 @@ jobs:
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: profiler-hard-disable-v2-${{ matrix.lane }}
-          path: ${{ runner.temp }}/profiler-hard-disable-v2-${{ matrix.lane }}/evidence
+          name: profiler-hard-disable-v3-${{ matrix.lane }}
+          path: ${{ runner.temp }}/profiler-hard-disable-v3-${{ matrix.lane }}/evidence
           if-no-files-found: warn
           retention-days: 7
