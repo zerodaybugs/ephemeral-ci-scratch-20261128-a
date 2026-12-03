@@ -1,0 +1,54 @@
+name: .NET Profiler Hard-Disable Causal Fix
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/dotnet-profiler-hard-disable-causal-fix.yml
+      - research/profiler-hard-disable/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: net10
+            sdk: 10.0.404
+            runtime_tag: v10.0.15
+            tfm: net10.0
+          - lane: net11
+            sdk: 11.0.100
+            runtime_tag: v11.0.0
+            tfm: net11.0
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ matrix.sdk }}
+
+      - name: Execute patched-runtime fix/revert matrix
+        shell: pwsh
+        run: >-
+          ./research/profiler-hard-disable/run-causal-fix.ps1
+          -Lane '${{ matrix.lane }}'
+          -Sdk '${{ matrix.sdk }}'
+          -RuntimeTag '${{ matrix.runtime_tag }}'
+          -Tfm '${{ matrix.tfm }}'
+
+      - name: Upload evidence
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: profiler-hard-disable-causal-fix-${{ matrix.lane }}
+          path: ${{ runner.temp }}/profiler-hard-disable-causal-fix-${{ matrix.lane }}/evidence
+          if-no-files-found: warn
+          retention-days: 7
