@@ -1,7 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
-using System.Security.Principal;
 using Microsoft.Diagnostics.NETCore.Client;
 
 [SupportedOSPlatform("windows")]
@@ -14,78 +13,119 @@ internal static class Program
     private static int Main(string[] args)
     {
         if (args.Length != 5) return 2;
-        int pid = int.Parse(args[0]);
-        string profilerPath = Path.GetFullPath(args[1]);
-        string protectedDir = Path.GetFullPath(args[2]);
-        string logPath = Path.GetFullPath(args[3]);
-        string phase = args[4];
 
+        string logPath = Path.GetFullPath(args[3]);
         void Log(string text)
         {
             File.AppendAllText(logPath, $"{DateTimeOffset.UtcNow:O} {text}\r\n");
         }
 
-        uint integrity = IntegrityRid();
-        int elevationType = TokenInt32(Native.TokenElevationType);
-        bool elevated = TokenInt32(Native.TokenElevation) != 0;
-        bool restricted = TokenIsRestricted();
-        bool adminEnabled = new WindowsPrincipal(WindowsIdentity.GetCurrent())
-            .IsInRole(WindowsBuiltInRole.Administrator);
-
-        Log($"phase={phase} pid={Environment.ProcessId} user={Environment.UserDomainName}\\{Environment.UserName} integrityRid={integrity} elevationType={elevationType} elevated={(elevated ? 1 : 0)} restricted={(restricted ? 1 : 0)} adminEnabled={(adminEnabled ? 1 : 0)}");
-
-        if (integrity != 8192 || elevated || !restricted || adminEnabled)
-        {
-            Log("MEDIUM_LUA_TOKEN_INVALID=1");
-            return 40;
-        }
-        Log("MEDIUM_LUA_TOKEN_CONFIRMED=1");
-
         try
         {
-            File.WriteAllText(Path.Combine(protectedDir, "medium-direct-write.txt"), "unexpected");
-            Log("MEDIUM_DIRECT_WRITE_UNEXPECTED=1");
-            return 41;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            Log("MEDIUM_DIRECT_WRITE_DENIED=1");
-        }
+            Log($"CLIENT_ENTRY=1 argc={args.Length} pid={Environment.ProcessId}");
+            int pid = int.Parse(args[0]);
+            string profilerPath = Path.GetFullPath(args[1]);
+            string protectedDir = Path.GetFullPath(args[2]);
+            string phase = args[4];
+            Log($"ARGUMENTS_PARSED=1 phase={phase} targetPid={pid}");
 
-        IntPtr directProcess = Native.OpenProcess(
-            ProcessCreateThread | ProcessVmOperation | ProcessVmWrite,
-            false,
-            unchecked((uint)pid));
-        if (directProcess != IntPtr.Zero)
-        {
-            Native.CloseHandle(directProcess);
-            Log("MEDIUM_DIRECT_PROCESS_INJECTION_OPEN_UNEXPECTED=1");
-            return 43;
-        }
-        Log($"MEDIUM_DIRECT_PROCESS_INJECTION_OPEN_DENIED=1 error={Marshal.GetLastWin32Error()}");
+            uint integrity = IntegrityRid();
+            Log($"TOKEN_INTEGRITY_RID={integrity}");
+            int elevationType = TokenInt32(Native.TokenElevationType);
+            Log($"TOKEN_ELEVATION_TYPE={elevationType}");
+            bool elevated = TokenInt32(Native.TokenElevation) != 0;
+            Log($"TOKEN_ELEVATED={(elevated ? 1 : 0)}");
+            bool restricted = TokenIsRestricted();
+            Log($"TOKEN_RESTRICTED={(restricted ? 1 : 0)}");
+            bool adminEnabled = IsAdministratorsSidEnabled();
+            Log($"TOKEN_ADMIN_ENABLED={(adminEnabled ? 1 : 0)}");
 
-        bool published = DiagnosticsClient.GetPublishedProcesses().Contains(pid);
-        Log($"DIAGNOSTICS_IPC_PUBLISHED_PROCESS_VISIBLE={(published ? 1 : 0)}");
+            if (integrity != 8192 || elevated || !restricted || adminEnabled)
+            {
+                Log("MEDIUM_LUA_TOKEN_INVALID=1");
+                return 40;
+            }
+            Log("MEDIUM_LUA_TOKEN_CONFIRMED=1");
 
-        try
-        {
-            Log("ATTACH_CALL_BEGIN=1");
-            var client = new DiagnosticsClient(pid);
-            client.AttachProfiler(
-                TimeSpan.FromSeconds(15),
-                Guid.Parse("6f61f373-7183-4f87-a2f5-23ee138e7d71"),
-                profilerPath);
-            Log("ATTACH_CALL_RETURNED=1");
-            return 0;
+            try
+            {
+                File.WriteAllText(Path.Combine(protectedDir, "medium-direct-write.txt"), "unexpected");
+                Log("MEDIUM_DIRECT_WRITE_UNEXPECTED=1");
+                return 41;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                Log("MEDIUM_DIRECT_WRITE_DENIED=1");
+            }
+
+            IntPtr directProcess = Native.OpenProcess(
+                ProcessCreateThread | ProcessVmOperation | ProcessVmWrite,
+                false,
+                unchecked((uint)pid));
+            if (directProcess != IntPtr.Zero)
+            {
+                Native.CloseHandle(directProcess);
+                Log("MEDIUM_DIRECT_PROCESS_INJECTION_OPEN_UNEXPECTED=1");
+                return 43;
+            }
+            Log($"MEDIUM_DIRECT_PROCESS_INJECTION_OPEN_DENIED=1 error={Marshal.GetLastWin32Error()}");
+
+            Log("PUBLISHED_PROCESS_ENUM_BEGIN=1");
+            bool published = DiagnosticsClient.GetPublishedProcesses().Contains(pid);
+            Log($"DIAGNOSTICS_IPC_PUBLISHED_PROCESS_VISIBLE={(published ? 1 : 0)}");
+
+            try
+            {
+                Log("ATTACH_CALL_BEGIN=1");
+                var client = new DiagnosticsClient(pid);
+                client.AttachProfiler(
+                    TimeSpan.FromSeconds(15),
+                    Guid.Parse("6f61f373-7183-4f87-a2f5-23ee138e7d71"),
+                    profilerPath);
+                Log("ATTACH_CALL_RETURNED=1");
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                Log($"ATTACH_EXCEPTION={ex.GetType().FullName}:{ex.Message}");
+                return 42;
+            }
+            finally
+            {
+                Log("CLIENT_ATTACH_FINALLY=1");
+            }
         }
         catch (Exception ex)
         {
-            Log($"ATTACH_EXCEPTION={ex.GetType().FullName}:{ex.Message}");
-            return 42;
+            try
+            {
+                Log($"CLIENT_FATAL={ex.GetType().FullName}:{ex.Message}");
+            }
+            catch
+            {
+                // The launcher still records the child exit code if even the public log path is unavailable.
+            }
+            return 99;
         }
         finally
         {
-            Log("CLIENT_FINALLY=1");
+            try { Log("CLIENT_MAIN_FINALLY=1"); } catch { }
+        }
+    }
+
+    private static bool IsAdministratorsSidEnabled()
+    {
+        if (!Native.ConvertStringSidToSidW("S-1-5-32-544", out IntPtr administratorsSid))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        try
+        {
+            if (!Native.CheckTokenMembership(IntPtr.Zero, administratorsSid, out bool isMember))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            return isMember;
+        }
+        finally
+        {
+            if (administratorsSid != IntPtr.Zero) Native.LocalFree(administratorsSid);
         }
     }
 
@@ -181,6 +221,15 @@ internal static class Program
 
         [DllImport("advapi32.dll", SetLastError = true)]
         internal static extern bool IsTokenRestricted(IntPtr token);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        internal static extern bool CheckTokenMembership(IntPtr tokenHandle, IntPtr sidToCheck, out bool isMember);
+
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        internal static extern bool ConvertStringSidToSidW(string stringSid, out IntPtr sid);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern IntPtr LocalFree(IntPtr memory);
 
         [DllImport("advapi32.dll", SetLastError = true)]
         internal static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
