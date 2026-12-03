@@ -9,10 +9,34 @@ internal static class Program
     private const uint TokenQuery = 0x0008;
     private const uint TokenAdjustDefault = 0x0080;
     private const uint TokenAdjustSessionId = 0x0100;
-    private const uint DisableMaxPrivilege = 0x1;
-    private const uint LuaToken = 0x4;
-    private const uint CreateUnicodeEnvironment = 0x400;
+    private const uint MaximumAllowed = 0x02000000;
+    private const uint CreateUnicodeEnvironment = 0x00000400;
+    private const uint SeGroupIntegrity = 0x00000020;
     private const uint WaitTimeout = 258;
+    private const int SecurityImpersonation = 2;
+    private const int TokenPrimary = 1;
+    private const int TokenIntegrityLevel = 25;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SecurityAttributes
+    {
+        public int length;
+        public IntPtr securityDescriptor;
+        public int inheritHandle;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SidAndAttributes
+    {
+        public IntPtr sid;
+        public uint attributes;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TokenMandatoryLabel
+    {
+        public SidAndAttributes label;
+    }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct StartupInfo
@@ -61,20 +85,33 @@ internal static class Program
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetExitCodeProcess(IntPtr process, out uint exitCode);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LocalFree(IntPtr memory);
+
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
 
     [DllImport("advapi32.dll", SetLastError = true)]
-    private static extern bool CreateRestrictedToken(
+    private static extern bool DuplicateTokenEx(
         IntPtr existingToken,
-        uint flags,
-        uint disableSidCount,
-        IntPtr sidsToDisable,
-        uint deletePrivilegeCount,
-        IntPtr privilegesToDelete,
-        uint restrictedSidCount,
-        IntPtr sidsToRestrict,
+        uint desiredAccess,
+        IntPtr tokenAttributes,
+        int impersonationLevel,
+        int tokenType,
         out IntPtr newToken);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool SetTokenInformation(
+        IntPtr token,
+        int tokenInformationClass,
+        IntPtr tokenInformation,
+        int tokenInformationLength);
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool ConvertStringSidToSidW(string stringSid, out IntPtr sid);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern uint GetLengthSid(IntPtr sid);
 
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern bool CreateProcessWithTokenW(
@@ -99,12 +136,44 @@ internal static class Program
         }
     }
 
+    private static void SetMediumIntegrity(IntPtr token)
+    {
+        if (!ConvertStringSidToSidW("S-1-16-8192", out IntPtr mediumSid))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+
+        IntPtr labelBuffer = IntPtr.Zero;
+        try
+        {
+            var label = new TokenMandatoryLabel
+            {
+                label = new SidAndAttributes
+                {
+                    sid = mediumSid,
+                    attributes = SeGroupIntegrity
+                }
+            };
+
+            int structureSize = Marshal.SizeOf<TokenMandatoryLabel>();
+            int informationSize = checked(structureSize + (int)GetLengthSid(mediumSid));
+            labelBuffer = Marshal.AllocHGlobal(structureSize);
+            Marshal.StructureToPtr(label, labelBuffer, false);
+
+            if (!SetTokenInformation(token, TokenIntegrityLevel, labelBuffer, informationSize))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+        finally
+        {
+            if (labelBuffer != IntPtr.Zero) Marshal.FreeHGlobal(labelBuffer);
+            if (mediumSid != IntPtr.Zero) LocalFree(mediumSid);
+        }
+    }
+
     private static int Main(string[] args)
     {
         if (args.Length < 1) return 2;
 
         IntPtr source = IntPtr.Zero;
-        IntPtr limited = IntPtr.Zero;
+        IntPtr medium = IntPtr.Zero;
         ProcessInformation process = default;
         try
         {
@@ -115,24 +184,28 @@ internal static class Program
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             Log("OPEN_PROCESS_TOKEN_OK=1");
 
-            if (!CreateRestrictedToken(
+            if (!DuplicateTokenEx(
                 source,
-                DisableMaxPrivilege | LuaToken,
-                0, IntPtr.Zero,
-                0, IntPtr.Zero,
-                0, IntPtr.Zero,
-                out limited))
+                MaximumAllowed,
+                IntPtr.Zero,
+                SecurityImpersonation,
+                TokenPrimary,
+                out medium))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
-            Log("CREATE_RESTRICTED_TOKEN_OK=1");
+            Log("DUPLICATE_PRIMARY_TOKEN_OK=1");
+
+            SetMediumIntegrity(medium);
+            Log("SET_MEDIUM_INTEGRITY_OK=1");
 
             var startup = new StartupInfo { cb = Marshal.SizeOf<StartupInfo>() };
             var command = new StringBuilder(string.Join(" ", args.Select(Quote)));
-            string? currentDirectory = Path.GetDirectoryName(Path.GetFullPath(args[0]));
+            string applicationPath = Path.GetFullPath(args[0]);
+            string? currentDirectory = Path.GetDirectoryName(applicationPath);
 
             if (!CreateProcessWithTokenW(
-                limited,
+                medium,
                 0,
-                Path.GetFullPath(args[0]),
+                applicationPath,
                 command,
                 CreateUnicodeEnvironment,
                 IntPtr.Zero,
@@ -169,7 +242,7 @@ internal static class Program
         {
             if (process.thread != IntPtr.Zero) CloseHandle(process.thread);
             if (process.process != IntPtr.Zero) CloseHandle(process.process);
-            if (limited != IntPtr.Zero) CloseHandle(limited);
+            if (medium != IntPtr.Zero) CloseHandle(medium);
             if (source != IntPtr.Zero) CloseHandle(source);
             Log("LAUNCHER_FINALLY=1");
         }
