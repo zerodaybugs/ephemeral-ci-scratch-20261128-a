@@ -21,6 +21,42 @@ Replace-Required 'root schema' 'profiler-hard-disable-v2-' 'profiler-hard-disabl
 Replace-Required 'protected marker root' 'ZdbProfilerHardDisableV2-' 'ZdbProfilerHardDisableV3-'
 Replace-Required 'client source' 'ClientProgram.cs' 'ClientProgramV3.cs'
 Replace-Required 'launcher source' 'LauncherProgram.cs' 'LauncherProgramV3.cs'
+Replace-Required 'public client scratch' @'
+$clientScratch = Join-Path $root 'client-scratch'
+'@ @'
+$clientScratch = Join-Path $env:PUBLIC ("ZdbProfilerHardDisableV3Scratch-" + $env:GITHUB_RUN_ID + '-' + $Lane)
+'@
+Replace-Required 'scratch cleanup' @'
+Remove-Item -Recurse -Force $root,$protected -ErrorAction SilentlyContinue
+'@ @'
+Remove-Item -Recurse -Force $root,$protected,$clientScratch -ErrorAction SilentlyContinue
+'@
+Replace-Required 'scratch ACL' @'
+New-Item -ItemType Directory -Force -Path $evidence,$nativeOut,$victimDir,$clientDir,$launcherDir,$protected,$clientScratch | Out-Null
+'@ @'
+New-Item -ItemType Directory -Force -Path $evidence,$nativeOut,$victimDir,$clientDir,$launcherDir,$protected,$clientScratch | Out-Null
+& icacls.exe $clientScratch /inheritance:r | Out-File -Encoding utf8 (Join-Path $evidence 'client-scratch-acl.txt')
+& icacls.exe $clientScratch /grant:r 'SYSTEM:(OI)(CI)F' 'BUILTIN\Administrators:(OI)(CI)F' 'BUILTIN\Users:(OI)(CI)M' |
+    Out-File -Append -Encoding utf8 (Join-Path $evidence 'client-scratch-acl.txt')
+'@
+Replace-Required 'public executable staging' @'
+$clientExe = Join-Path $clientDir 'out\Client.exe'
+$launcherDll = Join-Path $launcherDir 'out\Launcher.dll'
+$victims = [Collections.Generic.List[Diagnostics.Process]]::new()
+'@ @'
+$clientStaging = Join-Path $env:PUBLIC ("ZdbProfilerHardDisableV3Client-" + $env:GITHUB_RUN_ID + '-' + $Lane)
+Remove-Item -Recurse -Force $clientStaging -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path $clientStaging | Out-Null
+Copy-Item (Join-Path $clientDir 'out\*') $clientStaging -Recurse -Force
+Copy-Item $profilerDll (Join-Path $clientStaging 'MarkerProfiler.dll') -Force
+& icacls.exe $clientStaging /inheritance:r | Out-File -Encoding utf8 (Join-Path $evidence 'client-staging-acl.txt')
+& icacls.exe $clientStaging /grant:r 'SYSTEM:(OI)(CI)F' 'BUILTIN\Administrators:(OI)(CI)F' 'BUILTIN\Users:(OI)(CI)RX' |
+    Out-File -Append -Encoding utf8 (Join-Path $evidence 'client-staging-acl.txt')
+$clientExe = Join-Path $clientStaging 'Client.exe'
+$profilerDll = Join-Path $clientStaging 'MarkerProfiler.dll'
+$launcherDll = Join-Path $launcherDir 'out\Launcher.dll'
+$victims = [Collections.Generic.List[Diagnostics.Process]]::new()
+'@
 Replace-Required 'debugger hard-disable' @'
     $psi.Environment['DOTNET_EnableDiagnostics_Profiler'] = $profilerDiagnostics
 '@ @'
@@ -59,6 +95,14 @@ Replace-Required 'candidate summary fields' @'
             mediumDirectProtectedWriteDenied = $true
             mediumDirectProcessInjectionDenied = $true
             diagnosticsIpcStillAvailable = $true
+'@
+Replace-Required 'public staging cleanup' @'
+    Pop-Location
+}
+'@ @'
+    Remove-Item -Recurse -Force $clientScratch,$clientStaging -ErrorAction SilentlyContinue
+    Pop-Location
+}
 '@
 Replace-Required 'summary schema' "schema = 'dotnet-profiler-hard-disable-attach-v2'" "schema = 'dotnet-profiler-hard-disable-attach-v3'"
 Replace-Required 'decision name' "PASS_MEDIUM_TO_HIGH_NATIVE_CODE_EXECUTION_DESPITE_DOTNET_EnableDiagnostics_Profiler_0" "PASS_LUA_FILTERED_MEDIUM_TO_HIGH_NATIVE_CODE_EXECUTION_DESPITE_PROFILER_AND_DEBUGGER_HARD_DISABLE"
