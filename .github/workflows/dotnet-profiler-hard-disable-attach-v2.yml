@@ -34,6 +34,8 @@ jobs:
           dotnet-version: ${{ matrix.sdk }}
       - name: Execute exact-release boundary matrix v2
         shell: pwsh
+        env:
+          NoWarn: CA1416
         run: >-
           ./labs/profiler-hard-disable/bootstrap-v2.ps1
           -Lane '${{ matrix.lane }}'
