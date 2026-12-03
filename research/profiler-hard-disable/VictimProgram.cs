@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 internal static class Program
@@ -7,12 +8,39 @@ internal static class Program
     {
         string markerDir = Environment.GetEnvironmentVariable("ZDB_PROFILER_MARKER_DIR")
             ?? throw new InvalidOperationException("missing marker dir");
+
+        SetHighIntegrityLabel(markerDir);
+
         string identity = $"pid={Environment.ProcessId}\r\nuser={Environment.UserDomainName}\\{Environment.UserName}\r\nintegrityRid={IntegrityRid()}\r\n";
         File.WriteAllText(Path.Combine(markerDir, "victim-identity.txt"), identity);
         Console.WriteLine("READY " + identity.Replace("\r\n", " "));
         Console.Out.Flush();
         await Task.Delay(TimeSpan.FromMinutes(8));
         return 0;
+    }
+
+    private static void SetHighIntegrityLabel(string directory)
+    {
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = Path.Combine(Environment.SystemDirectory, "icacls.exe"),
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        startInfo.ArgumentList.Add(directory);
+        startInfo.ArgumentList.Add("/setintegritylevel");
+        startInfo.ArgumentList.Add("(OI)(CI)H");
+
+        using Process process = Process.Start(startInfo)
+            ?? throw new InvalidOperationException("failed to start icacls");
+        process.WaitForExit();
+        string stdout = process.StandardOutput.ReadToEnd();
+        string stderr = process.StandardError.ReadToEnd();
+        if (process.ExitCode != 0)
+        {
+            throw new InvalidOperationException($"icacls failed: {process.ExitCode}; {stdout}; {stderr}");
+        }
     }
 
     private static uint IntegrityRid()
