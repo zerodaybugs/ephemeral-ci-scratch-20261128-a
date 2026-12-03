@@ -1,0 +1,54 @@
+name: .NET Profiler Hard-Disable Linux Capability EoP
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/dotnet-profiler-hard-disable-linux-capability.yml
+      - research/profiler-hard-disable/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: net10
+            sdk: 10.0.404
+            runtime_tag: v10.0.15
+            tfm: net10.0
+          - lane: net11
+            sdk: 11.0.100
+            runtime_tag: v11.0.0
+            tfm: net11.0
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ matrix.sdk }}
+
+      - name: Execute same-UID Linux capability boundary matrix
+        shell: bash
+        run: >-
+          ./research/profiler-hard-disable/run-linux-capability.sh
+          '${{ matrix.lane }}'
+          '${{ matrix.sdk }}'
+          '${{ matrix.runtime_tag }}'
+          '${{ matrix.tfm }}'
+
+      - name: Upload evidence
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: profiler-hard-disable-linux-capability-${{ matrix.lane }}
+          path: ${{ runner.temp }}/profiler-hard-disable-linux-capability-${{ matrix.lane }}/evidence
+          if-no-files-found: warn
+          retention-days: 7
