@@ -1,12 +1,12 @@
 name: .NET Profiler Hard-Disable Attach Boundary v2
 
 on:
-  workflow_dispatch:
   push:
     branches: [main]
     paths:
       - .github/workflows/dotnet-profiler-hard-disable-attach-v2.yml
-      - labs/profiler-hard-disable/bootstrap-v2.ps1
+      - research/profiler-hard-disable/**
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -27,24 +27,26 @@ jobs:
             tfm: net11.0
     runs-on: windows-latest
     timeout-minutes: 45
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: ${{ matrix.sdk }}
-      - name: Execute exact-release boundary matrix v2
+
+      - name: Execute exact-release boundary matrix
         shell: pwsh
-        env:
-          NoWarn: CA1416
         run: >-
-          ./labs/profiler-hard-disable/bootstrap-v2.ps1
+          ./research/profiler-hard-disable/run.ps1
           -Lane '${{ matrix.lane }}'
           -Sdk '${{ matrix.sdk }}'
           -RuntimeTag '${{ matrix.runtime_tag }}'
           -Tfm '${{ matrix.tfm }}'
+
       - name: Upload evidence
-        if: always()
         uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: profiler-hard-disable-v2-${{ matrix.lane }}
           path: ${{ runner.temp }}/profiler-hard-disable-v2-${{ matrix.lane }}/evidence
