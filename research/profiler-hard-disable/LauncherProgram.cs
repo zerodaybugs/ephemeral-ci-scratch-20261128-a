@@ -2,21 +2,20 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
 
-static class Program
+internal static class Program
 {
-    const uint TOKEN_ASSIGN_PRIMARY = 0x0001;
-    const uint TOKEN_DUPLICATE = 0x0002;
-    const uint TOKEN_QUERY = 0x0008;
-    const uint TOKEN_ADJUST_DEFAULT = 0x0080;
-    const uint TOKEN_ADJUST_SESSIONID = 0x0100;
-    const uint DISABLE_MAX_PRIVILEGE = 0x1;
-    const uint LUA_TOKEN = 0x4;
-    const uint LOGON_WITH_PROFILE = 0x1;
-    const uint CREATE_UNICODE_ENVIRONMENT = 0x400;
-    const uint WAIT_TIMEOUT = 258;
+    private const uint TokenAssignPrimary = 0x0001;
+    private const uint TokenDuplicate = 0x0002;
+    private const uint TokenQuery = 0x0008;
+    private const uint TokenAdjustDefault = 0x0080;
+    private const uint TokenAdjustSessionId = 0x0100;
+    private const uint DisableMaxPrivilege = 0x1;
+    private const uint LuaToken = 0x4;
+    private const uint CreateUnicodeEnvironment = 0x400;
+    private const uint WaitTimeout = 258;
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    struct STARTUPINFO
+    private struct StartupInfo
     {
         public int cb;
         public string? reserved;
@@ -39,7 +38,7 @@ static class Program
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    struct PROCESS_INFORMATION
+    private struct ProcessInformation
     {
         public IntPtr process;
         public IntPtr thread;
@@ -48,25 +47,25 @@ static class Program
     }
 
     [DllImport("kernel32.dll")]
-    static extern IntPtr GetCurrentProcess();
+    private static extern IntPtr GetCurrentProcess();
 
     [DllImport("kernel32.dll")]
-    static extern bool CloseHandle(IntPtr handle);
+    private static extern bool CloseHandle(IntPtr handle);
 
     [DllImport("kernel32.dll")]
-    static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+    private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
 
     [DllImport("kernel32.dll", SetLastError = true)]
-    static extern bool TerminateProcess(IntPtr process, uint exitCode);
+    private static extern bool TerminateProcess(IntPtr process, uint exitCode);
 
     [DllImport("kernel32.dll", SetLastError = true)]
-    static extern bool GetExitCodeProcess(IntPtr process, out uint exitCode);
+    private static extern bool GetExitCodeProcess(IntPtr process, out uint exitCode);
 
     [DllImport("advapi32.dll", SetLastError = true)]
-    static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
 
     [DllImport("advapi32.dll", SetLastError = true)]
-    static extern bool CreateRestrictedToken(
+    private static extern bool CreateRestrictedToken(
         IntPtr existingToken,
         uint flags,
         uint disableSidCount,
@@ -78,7 +77,7 @@ static class Program
         out IntPtr newToken);
 
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    static extern bool CreateProcessWithTokenW(
+    private static extern bool CreateProcessWithTokenW(
         IntPtr token,
         uint logonFlags,
         string? applicationName,
@@ -86,54 +85,70 @@ static class Program
         uint creationFlags,
         IntPtr environment,
         string? currentDirectory,
-        ref STARTUPINFO startupInfo,
-        out PROCESS_INFORMATION processInformation);
+        ref StartupInfo startupInfo,
+        out ProcessInformation processInformation);
 
-    static string Quote(string value) => "\"" + value.Replace("\"", "\\\"") + "\"";
+    private static string Quote(string value) => "\"" + value.Replace("\"", "\\\"") + "\"";
 
-    static int Main(string[] args)
+    private static void Log(string text)
+    {
+        string? path = Environment.GetEnvironmentVariable("ZDB_LAUNCHER_LOG");
+        if (!string.IsNullOrEmpty(path))
+        {
+            File.AppendAllText(path, $"{DateTimeOffset.UtcNow:O} {text}\r\n");
+        }
+    }
+
+    private static int Main(string[] args)
     {
         if (args.Length < 1) return 2;
 
         IntPtr source = IntPtr.Zero;
         IntPtr limited = IntPtr.Zero;
-        PROCESS_INFORMATION process = default;
+        ProcessInformation process = default;
         try
         {
-            uint access = TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY |
-                          TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID;
+            Log($"LAUNCHER_BEGIN app={args[0]} argc={args.Length}");
+            uint access = TokenAssignPrimary | TokenDuplicate | TokenQuery |
+                          TokenAdjustDefault | TokenAdjustSessionId;
             if (!OpenProcessToken(GetCurrentProcess(), access, out source))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
+            Log("OPEN_PROCESS_TOKEN_OK=1");
 
             if (!CreateRestrictedToken(
                 source,
-                DISABLE_MAX_PRIVILEGE | LUA_TOKEN,
+                DisableMaxPrivilege | LuaToken,
                 0, IntPtr.Zero,
                 0, IntPtr.Zero,
                 0, IntPtr.Zero,
                 out limited))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
+            Log("CREATE_RESTRICTED_TOKEN_OK=1");
 
-            var startup = new STARTUPINFO { cb = Marshal.SizeOf<STARTUPINFO>() };
+            var startup = new StartupInfo { cb = Marshal.SizeOf<StartupInfo>() };
             var command = new StringBuilder(string.Join(" ", args.Select(Quote)));
+            string? currentDirectory = Path.GetDirectoryName(Path.GetFullPath(args[0]));
 
             if (!CreateProcessWithTokenW(
                 limited,
-                LOGON_WITH_PROFILE,
-                null,
+                0,
+                Path.GetFullPath(args[0]),
                 command,
-                CREATE_UNICODE_ENVIRONMENT,
+                CreateUnicodeEnvironment,
                 IntPtr.Zero,
-                null,
+                currentDirectory,
                 ref startup,
                 out process))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
+            Log($"CREATE_PROCESS_OK=1 childPid={process.processId}");
 
             uint wait = WaitForSingleObject(process.process, 30000);
-            if (wait == WAIT_TIMEOUT)
+            Log($"WAIT_RESULT={wait}");
+            if (wait == WaitTimeout)
             {
                 TerminateProcess(process.process, 124);
                 WaitForSingleObject(process.process, 5000);
+                Log("CHILD_TIMEOUT_KILLED=1");
                 return 124;
             }
 
@@ -142,8 +157,13 @@ static class Program
 
             if (!GetExitCodeProcess(process.process, out uint code))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
-
+            Log($"CHILD_EXIT_CODE={code}");
             return unchecked((int)code);
+        }
+        catch (Exception ex)
+        {
+            Log($"LAUNCHER_EXCEPTION={ex.GetType().FullName}:{ex.Message}");
+            return 90;
         }
         finally
         {
@@ -151,6 +171,7 @@ static class Program
             if (process.process != IntPtr.Zero) CloseHandle(process.process);
             if (limited != IntPtr.Zero) CloseHandle(limited);
             if (source != IntPtr.Zero) CloseHandle(source);
+            Log("LAUNCHER_FINALLY=1");
         }
     }
 }
