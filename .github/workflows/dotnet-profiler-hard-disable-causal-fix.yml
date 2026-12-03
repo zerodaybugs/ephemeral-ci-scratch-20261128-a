@@ -42,7 +42,7 @@ jobs:
       - name: Execute patched-runtime fix/revert matrix
         shell: pwsh
         run: >-
-          ./research/profiler-hard-disable/run-causal-fix.ps1
+          ./research/profiler-hard-disable/run-causal-fix-selected.ps1
           -Lane '${{ matrix.lane }}'
           -Sdk '${{ matrix.sdk }}'
           -RuntimeTag '${{ matrix.runtime_tag }}'
