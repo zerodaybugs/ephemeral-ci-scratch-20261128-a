@@ -20,6 +20,7 @@ function Replace-Required([string]$label, [string]$needle, [string]$replacement)
 Replace-Required 'CoreCLR build flag' '.\build.cmd -subset clr -configuration Release -architecture x64' '.\build.cmd -subset clr -configuration Release -arch x64'
 Replace-Required 'client source' 'ClientProgram.cs' 'ClientProgramV3.cs'
 Replace-Required 'launcher source' 'LauncherProgram.cs' 'LauncherProgramV3.cs'
+Replace-Required 'self-contained client' '--self-contained false -p:UseAppHost=true' '--self-contained true -p:UseAppHost=true'
 Replace-Required 'public client scratch' @'
 $clientScratch = Join-Path $root 'client-scratch'
 '@ @'
