@@ -163,7 +163,7 @@ internal static class Program
 
     private static int Main(string[] args)
     {
-        if (args.Length < 1) return 2;
+        if (args.Length < 5) return 2;
 
         IntPtr source = IntPtr.Zero;
         IntPtr limited = IntPtr.Zero;
@@ -193,6 +193,23 @@ internal static class Program
             SetMediumIntegrity(limited);
             Log("SET_MEDIUM_INTEGRITY_OK=1");
 
+            // The hosted runner's TEMP directory is private to the elevated runner token.
+            // A real LUA-filtered child must receive a writable location for runtime-host
+            // scratch state; its own diagnostics server is irrelevant to the test and is
+            // disabled so only the victim's diagnostics endpoint is exercised.
+            string logPath = Path.GetFullPath(args[4]);
+            string scratch = Path.GetDirectoryName(logPath)
+                ?? throw new InvalidOperationException("client log directory missing");
+            Directory.CreateDirectory(scratch);
+            Environment.SetEnvironmentVariable("TEMP", scratch);
+            Environment.SetEnvironmentVariable("TMP", scratch);
+            Environment.SetEnvironmentVariable("DOTNET_CLI_HOME", scratch);
+            Environment.SetEnvironmentVariable("DOTNET_EnableDiagnostics", "0");
+            Environment.SetEnvironmentVariable("COMPlus_EnableDiagnostics", "0");
+            Environment.SetEnvironmentVariable("DOTNET_NOLOGO", "1");
+            Environment.SetEnvironmentVariable("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1");
+            Log($"CHILD_ENV_READY=1 scratch={scratch}");
+
             var startup = new StartupInfo { cb = Marshal.SizeOf<StartupInfo>() };
             var command = new StringBuilder(string.Join(" ", args.Select(Quote)));
             string applicationPath = Path.GetFullPath(args[0]);
@@ -211,7 +228,7 @@ internal static class Program
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             Log($"CREATE_PROCESS_OK=1 childPid={process.processId}");
 
-            uint wait = WaitForSingleObject(process.process, 30000);
+            uint wait = WaitForSingleObject(process.process, 45000);
             Log($"WAIT_RESULT={wait}");
             if (wait == WaitTimeout)
             {
