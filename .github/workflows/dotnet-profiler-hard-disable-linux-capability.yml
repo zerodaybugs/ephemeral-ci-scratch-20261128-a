@@ -38,7 +38,7 @@ jobs:
       - name: Execute same-UID Linux capability boundary matrix
         shell: bash
         run: >-
-          bash ./research/profiler-hard-disable/run-linux-capability.sh
+          bash ./research/profiler-hard-disable/run-linux-capability-selected.sh
           '${{ matrix.lane }}'
           '${{ matrix.sdk }}'
           '${{ matrix.runtime_tag }}'
