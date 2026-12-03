@@ -21,6 +21,7 @@ Replace-Required 'root schema' 'profiler-hard-disable-v2-' 'profiler-hard-disabl
 Replace-Required 'protected marker root' 'ZdbProfilerHardDisableV2-' 'ZdbProfilerHardDisableV3-'
 Replace-Required 'client source' 'ClientProgram.cs' 'ClientProgramV3.cs'
 Replace-Required 'launcher source' 'LauncherProgram.cs' 'LauncherProgramV3.cs'
+Replace-Required 'self-contained client' '--self-contained false -p:UseAppHost=true' '--self-contained true -p:UseAppHost=true'
 Replace-Required 'public client scratch' @'
 $clientScratch = Join-Path $root 'client-scratch'
 '@ @'
