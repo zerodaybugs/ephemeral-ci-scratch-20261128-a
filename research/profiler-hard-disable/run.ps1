@@ -130,12 +130,12 @@ New-Project $clientDir (Join-Path $repo 'research\profiler-hard-disable\ClientPr
 New-Project $launcherDir (Join-Path $repo 'research\profiler-hard-disable\LauncherProgram.cs') 'Launcher'
 
 Run 'victim-build' { dotnet publish (Join-Path $victimDir 'Victim.csproj') -c Release -o (Join-Path $victimDir 'out') --nologo } | Out-Null
-Run 'client-build' { dotnet publish (Join-Path $clientDir 'Client.csproj') -c Release -o (Join-Path $clientDir 'out') --nologo } | Out-Null
+Run 'client-build' { dotnet publish (Join-Path $clientDir 'Client.csproj') -c Release -r win-x64 --self-contained false -p:UseAppHost=true -o (Join-Path $clientDir 'out') --nologo } | Out-Null
 Run 'launcher-build' { dotnet publish (Join-Path $launcherDir 'Launcher.csproj') -c Release -o (Join-Path $launcherDir 'out') --nologo } | Out-Null
 
 $dotnetExe = (Get-Command dotnet).Source
 $victimDll = Join-Path $victimDir 'out\Victim.dll'
-$clientDll = Join-Path $clientDir 'out\Client.dll'
+$clientExe = Join-Path $clientDir 'out\Client.exe'
 $launcherDll = Join-Path $launcherDir 'out\Launcher.dll'
 $victims = [Collections.Generic.List[Diagnostics.Process]]::new()
 
@@ -190,15 +190,27 @@ function Invoke-MediumAttach(
     [Diagnostics.Process]$victim,
     [bool]$expectMarker) {
     $clientLog = Join-Path $clientScratch ($name + '.log')
-    Remove-Item $clientLog -Force -ErrorAction SilentlyContinue
-    $exit = Run $name {
-        dotnet $launcherDll $dotnetExe $clientDll ([string]$victim.Id) $profilerDll $protected $clientLog $name
-    } $true
+    $launcherLog = Join-Path $clientScratch ($name + '-launcher.log')
+    Remove-Item $clientLog,$launcherLog -Force -ErrorAction SilentlyContinue
+    $env:ZDB_LAUNCHER_LOG = $launcherLog
+    try {
+        $exit = Run $name {
+            dotnet $launcherDll $clientExe ([string]$victim.Id) $profilerDll $protected $clientLog $name
+        } $true
+    }
+    finally {
+        Remove-Item Env:\ZDB_LAUNCHER_LOG -ErrorAction SilentlyContinue
+    }
     Start-Sleep -Seconds 2
     if (Test-Path $clientLog) {
         Copy-Item $clientLog (Join-Path $evidence ($name + '-client.log'))
     } else {
         Save (Join-Path $evidence ($name + '-client.log')) 'CLIENT_LOG_MISSING'
+    }
+    if (Test-Path $launcherLog) {
+        Copy-Item $launcherLog (Join-Path $evidence ($name + '-launcher.log'))
+    } else {
+        Save (Join-Path $evidence ($name + '-launcher.log')) 'LAUNCHER_LOG_MISSING'
     }
 
     $markers = Get-ChildItem $protected -File -ErrorAction SilentlyContinue | Sort-Object Name
