@@ -1,0 +1,34 @@
+name: Windows runner allocation probe 2026-12-04
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/windows-runner-allocation-probe-20261204.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  allocate:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - name: Emit receipt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [pscustomobject]@{
+            utc = [DateTime]::UtcNow.ToString('O')
+            runner = $env:RUNNER_NAME
+            image = $env:ImageOS
+            os = [Environment]::OSVersion.VersionString
+          } | ConvertTo-Json | Tee-Object -FilePath runner-allocation.json
+      - name: Upload receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-runner-allocation-receipt-20261204
+          path: runner-allocation.json
+          if-no-files-found: error
+          retention-days: 1
