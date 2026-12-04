@@ -1,0 +1,181 @@
+name: Workload broker exact-release runtime validation
+run-name: Workload broker exact-release runtime validation
+
+on:
+  push:
+    branches:
+      - research/workload-broker-runtime-20261204
+    paths:
+      - .github/workflows/workload-broker-runtime-20261204.yml
+      - runtime-trigger.txt
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  validate:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout runner repository
+        uses: actions/checkout@v4
+
+      - name: Install exact SDK release gates
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            10.0.404
+            11.0.100
+
+      - name: Run OIDC-gated private validation and encrypt evidence
+        shell: pwsh
+        env:
+          BUNDLE_ENDPOINT: https://vercel-deploy-path-smoke-20260829-coldocfb4.vercel.app/api/bundle
+          BUNDLE_AUDIENCE: msrc-workload-broker-s3BEFhdVBqKbU5s6
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $output = Join-Path $env:GITHUB_WORKSPACE 'public-output'
+          $project = Join-Path $env:RUNNER_TEMP 'broker-project'
+          $evidence = Join-Path $env:RUNNER_TEMP 'broker-evidence'
+          $plainZip = Join-Path $env:RUNNER_TEMP 'broker-evidence.zip'
+          Remove-Item -LiteralPath $output,$project,$evidence,$plainZip -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $output,$project,$evidence | Out-Null
+
+          $bundle = $null
+          $key = $null
+          $fatal = $null
+          $statuses = @()
+          try {
+            if ([string]::IsNullOrWhiteSpace($env:ACTIONS_ID_TOKEN_REQUEST_URL) -or
+                [string]::IsNullOrWhiteSpace($env:ACTIONS_ID_TOKEN_REQUEST_TOKEN)) {
+              throw 'GitHub OIDC request variables are unavailable.'
+            }
+
+            $audience = [Uri]::EscapeDataString($env:BUNDLE_AUDIENCE)
+            $separator = if ($env:ACTIONS_ID_TOKEN_REQUEST_URL.Contains('?')) { '&' } else { '?' }
+            $tokenUri = $env:ACTIONS_ID_TOKEN_REQUEST_URL + $separator + 'audience=' + $audience
+            $oidc = Invoke-RestMethod -Method Get -Uri $tokenUri -Headers @{ Authorization = "Bearer $env:ACTIONS_ID_TOKEN_REQUEST_TOKEN" }
+            if ([string]::IsNullOrWhiteSpace($oidc.value)) { throw 'GitHub OIDC token response was empty.' }
+
+            $bundle = Invoke-RestMethod -Method Post -Uri $env:BUNDLE_ENDPOINT -Headers @{ Authorization = "Bearer $($oidc.value)"; 'Content-Type' = 'application/json' } -Body '{}'
+            if ([string]::IsNullOrWhiteSpace($bundle.programGzipBase64) -or
+                [string]::IsNullOrWhiteSpace($bundle.csprojBase64) -or
+                [string]::IsNullOrWhiteSpace($bundle.evidenceKey)) {
+              throw 'OIDC-gated bundle is incomplete.'
+            }
+
+            $programPath = Join-Path $project 'Program.cs'
+            $csprojPath = Join-Path $project 'WorkloadBrokerResidual.csproj'
+            $compressed = [Convert]::FromBase64String($bundle.programGzipBase64)
+            $memory = [IO.MemoryStream]::new($compressed)
+            $gzip = [IO.Compression.GZipStream]::new($memory,[IO.Compression.CompressionMode]::Decompress)
+            $programFile = [IO.File]::Create($programPath)
+            try { $gzip.CopyTo($programFile) } finally { $programFile.Dispose(); $gzip.Dispose(); $memory.Dispose() }
+            [IO.File]::WriteAllBytes($csprojPath,[Convert]::FromBase64String($bundle.csprojBase64))
+            (Get-FileHash -LiteralPath $programPath -Algorithm SHA256).Hash | Set-Content -LiteralPath (Join-Path $evidence 'program-source.sha256') -Encoding ascii
+
+            $specs = @(
+              [pscustomobject]@{ Sdk='10.0.404'; Tfm='net10.0-windows'; Runtime='10.0.15' },
+              [pscustomobject]@{ Sdk='11.0.100'; Tfm='net11.0-windows'; Runtime='11.0.0' }
+            )
+
+            foreach ($spec in $specs) {
+              $caseEvidence = Join-Path $evidence $spec.Sdk
+              $caseWork = Join-Path $env:RUNNER_TEMP ("broker-work-" + $spec.Sdk)
+              New-Item -ItemType Directory -Path $caseEvidence,$caseWork -Force | Out-Null
+              @"
+          {
+            "sdk": {
+              "version": "$($spec.Sdk)",
+              "rollForward": "disable"
+            }
+          }
+          "@ | Set-Content -LiteralPath (Join-Path $project 'global.json') -Encoding utf8
+
+              Push-Location $project
+              try {
+                $actualSdk = (& dotnet --version).Trim()
+                $actualSdk | Set-Content -LiteralPath (Join-Path $caseEvidence 'sdk-version.txt') -Encoding ascii
+                if ($actualSdk -ne $spec.Sdk) { throw "SDK gate mismatch: expected $($spec.Sdk), got $actualSdk" }
+                & dotnet --info *> (Join-Path $caseEvidence 'dotnet-info.txt')
+                & dotnet --list-sdks *> (Join-Path $caseEvidence 'dotnet-list-sdks.txt')
+                & dotnet --list-runtimes *> (Join-Path $caseEvidence 'dotnet-list-runtimes.txt')
+
+                $buildLog = Join-Path $caseEvidence 'build.txt'
+                & dotnet build $csprojPath -c Release -p:LabTargetFramework=$($spec.Tfm) -p:AssemblyName=WorkloadBrokerResidual --nologo *> $buildLog
+                $buildExit = $LASTEXITCODE
+                if ($buildExit -ne 0) { throw "Build failed for $($spec.Sdk), exit $buildExit" }
+
+                $dll = Join-Path $project ("bin\Release\" + $spec.Tfm + "\WorkloadBrokerResidual.dll")
+                if (-not (Test-Path -LiteralPath $dll)) { throw "Built DLL missing: $dll" }
+                $runLog = Join-Path $caseEvidence 'runtime-console.txt'
+                & dotnet $dll orchestrate --sdk $spec.Sdk --work $caseWork --project $project *> $runLog
+                $probeExit = $LASTEXITCODE
+                "PROBE_EXIT=$probeExit" | Set-Content -LiteralPath (Join-Path $caseEvidence 'probe-exit.txt') -Encoding ascii
+                Copy-Item -Path (Join-Path $caseWork '*') -Destination $caseEvidence -Recurse -Force -ErrorAction SilentlyContinue
+
+                $resultPath = Join-Path $caseWork 'result.json'
+                $candidate = $false
+                if (Test-Path -LiteralPath $resultPath) {
+                  $result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json
+                  $candidate = [bool]$result.candidate
+                }
+                $status = if ($probeExit -eq 0 -and $candidate) { 'PASS' } else { 'FAIL' }
+                $statuses += [pscustomobject]@{ Sdk=$spec.Sdk; Tfm=$spec.Tfm; ExpectedRuntime=$spec.Runtime; ProbeExit=$probeExit; Status=$status }
+              }
+              catch {
+                $_ | Out-String | Set-Content -LiteralPath (Join-Path $caseEvidence 'case-exception.txt') -Encoding utf8
+                $statuses += [pscustomobject]@{ Sdk=$spec.Sdk; Tfm=$spec.Tfm; ExpectedRuntime=$spec.Runtime; ProbeExit=-1; Status='ERROR' }
+              }
+              finally { Pop-Location }
+            }
+          }
+          catch {
+            $fatal = $_ | Out-String
+            $fatal | Set-Content -LiteralPath (Join-Path $evidence 'workflow-fatal.txt') -Encoding utf8
+          }
+          finally {
+            $statuses | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $evidence 'matrix-summary.json') -Encoding utf8
+            $allPass = ($statuses.Count -eq 2 -and @($statuses | Where-Object Status -ne 'PASS').Count -eq 0)
+            $publicStatus = if ($allPass) { 'BOTH_RELEASE_GATES_PASS' } elseif ($fatal) { 'WORKFLOW_FATAL' } else { 'ONE_OR_MORE_GATES_FAILED' }
+            $publicStatus | Set-Content -LiteralPath (Join-Path $output 'result-summary.txt') -Encoding ascii
+
+            if ($bundle -and -not [string]::IsNullOrWhiteSpace($bundle.evidenceKey)) {
+              Compress-Archive -Path (Join-Path $evidence '*') -DestinationPath $plainZip -CompressionLevel Optimal -Force
+              $key = [Convert]::FromBase64String($bundle.evidenceKey)
+              $plain = [IO.File]::ReadAllBytes($plainZip)
+              $nonce = [byte[]]::new(12)
+              [Security.Cryptography.RandomNumberGenerator]::Fill($nonce)
+              $tag = [byte[]]::new(16)
+              $cipher = [byte[]]::new($plain.Length)
+              $aad = [Text.Encoding]::UTF8.GetBytes('MSRC-WORKLOAD-BROKER-EVIDENCE-V1')
+              $aes = [Security.Cryptography.AesGcm]::new($key,16)
+              try { $aes.Encrypt($nonce,$plain,$cipher,$tag,$aad) } finally { $aes.Dispose() }
+              $magic = [Text.Encoding]::ASCII.GetBytes('WBE1')
+              $encrypted = [byte[]]::new($magic.Length + $nonce.Length + $tag.Length + $cipher.Length)
+              [Buffer]::BlockCopy($magic,0,$encrypted,0,$magic.Length)
+              [Buffer]::BlockCopy($nonce,0,$encrypted,$magic.Length,$nonce.Length)
+              [Buffer]::BlockCopy($tag,0,$encrypted,$magic.Length+$nonce.Length,$tag.Length)
+              [Buffer]::BlockCopy($cipher,0,$encrypted,$magic.Length+$nonce.Length+$tag.Length,$cipher.Length)
+              $encPath = Join-Path $output 'workload-broker-evidence.wbe'
+              [IO.File]::WriteAllBytes($encPath,$encrypted)
+              (Get-FileHash -LiteralPath $encPath -Algorithm SHA256).Hash | Set-Content -LiteralPath (Join-Path $output 'workload-broker-evidence.sha256') -Encoding ascii
+              [Array]::Clear($plain,0,$plain.Length)
+              [Array]::Clear($cipher,0,$cipher.Length)
+              [Array]::Clear($key,0,$key.Length)
+            }
+
+            if ($bundle) { $bundle.evidenceKey = $null; $bundle.programGzipBase64 = $null; $bundle.csprojBase64 = $null }
+            Remove-Item -LiteralPath $plainZip,$project,$evidence -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Upload encrypted evidence only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: workload-broker-encrypted-evidence
+          path: public-output/*
+          if-no-files-found: error
+          retention-days: 1
