@@ -7,6 +7,7 @@ on:
       - research/workload-broker-runtime-20261204
     paths:
       - .github/workflows/workload-broker-runtime-20261204.yml
+      - encrypted/workload-broker-source.wbs.b64
       - runtime-trigger.txt
 
 permissions:
@@ -31,7 +32,7 @@ jobs:
       - name: Run OIDC-gated private validation and encrypt evidence
         shell: pwsh
         env:
-          BUNDLE_ENDPOINT: https://vercel-deploy-path-smoke-20260829-coldocfb4.vercel.app/api/bundle
+          BUNDLE_ENDPOINT: https://vercel-deploy-path-smoke-20260829-6w20zwl72.vercel.app/api/bundle
           BUNDLE_AUDIENCE: msrc-workload-broker-s3BEFhdVBqKbU5s6
         run: |
           $ErrorActionPreference = 'Stop'
@@ -44,7 +45,6 @@ jobs:
           New-Item -ItemType Directory -Path $output,$project,$evidence | Out-Null
 
           $bundle = $null
-          $key = $null
           $fatal = $null
           $statuses = @()
           try {
@@ -60,21 +60,43 @@ jobs:
             if ([string]::IsNullOrWhiteSpace($oidc.value)) { throw 'GitHub OIDC token response was empty.' }
 
             $bundle = Invoke-RestMethod -Method Post -Uri $env:BUNDLE_ENDPOINT -Headers @{ Authorization = "Bearer $($oidc.value)"; 'Content-Type' = 'application/json' } -Body '{}'
-            if ([string]::IsNullOrWhiteSpace($bundle.programGzipBase64) -or
-                [string]::IsNullOrWhiteSpace($bundle.csprojBase64) -or
+            if ([string]::IsNullOrWhiteSpace($bundle.sourceKey) -or
                 [string]::IsNullOrWhiteSpace($bundle.evidenceKey)) {
-              throw 'OIDC-gated bundle is incomplete.'
+              throw 'OIDC-gated key response is incomplete.'
             }
+
+            $sourceBlobPath = Join-Path $env:GITHUB_WORKSPACE 'encrypted\workload-broker-source.wbs.b64'
+            $sourceBlob = [Convert]::FromBase64String((Get-Content -LiteralPath $sourceBlobPath -Raw).Trim())
+            if ($sourceBlob.Length -lt 49 -or [Text.Encoding]::ASCII.GetString($sourceBlob,0,4) -ne 'WBS1') {
+              throw 'Encrypted source bundle header is invalid.'
+            }
+            $sourceKey = [Convert]::FromBase64String($bundle.sourceKey)
+            $sourceNonce = $sourceBlob[4..15]
+            $sourceTag = $sourceBlob[($sourceBlob.Length-16)..($sourceBlob.Length-1)]
+            $sourceCipher = $sourceBlob[16..($sourceBlob.Length-17)]
+            $sourcePlain = [byte[]]::new($sourceCipher.Length)
+            $sourceAad = [Text.Encoding]::UTF8.GetBytes('MSRC-WORKLOAD-BROKER-SOURCE-V1')
+            $sourceAes = [Security.Cryptography.AesGcm]::new($sourceKey,16)
+            try { $sourceAes.Decrypt($sourceNonce,$sourceCipher,$sourceTag,$sourcePlain,$sourceAad) } finally { $sourceAes.Dispose() }
+
+            $compressedStream = [IO.MemoryStream]::new($sourcePlain)
+            $gzip = [IO.Compression.GZipStream]::new($compressedStream,[IO.Compression.CompressionMode]::Decompress)
+            $reader = [IO.StreamReader]::new($gzip,[Text.Encoding]::UTF8)
+            try { $sourceObject = ($reader.ReadToEnd() | ConvertFrom-Json) } finally { $reader.Dispose(); $gzip.Dispose(); $compressedStream.Dispose() }
 
             $programPath = Join-Path $project 'Program.cs'
             $csprojPath = Join-Path $project 'WorkloadBrokerResidual.csproj'
-            $compressed = [Convert]::FromBase64String($bundle.programGzipBase64)
-            $memory = [IO.MemoryStream]::new($compressed)
-            $gzip = [IO.Compression.GZipStream]::new($memory,[IO.Compression.CompressionMode]::Decompress)
-            $programFile = [IO.File]::Create($programPath)
-            try { $gzip.CopyTo($programFile) } finally { $programFile.Dispose(); $gzip.Dispose(); $memory.Dispose() }
-            [IO.File]::WriteAllBytes($csprojPath,[Convert]::FromBase64String($bundle.csprojBase64))
-            (Get-FileHash -LiteralPath $programPath -Algorithm SHA256).Hash | Set-Content -LiteralPath (Join-Path $evidence 'program-source.sha256') -Encoding ascii
+            [IO.File]::WriteAllText($programPath,[string]$sourceObject.program,[Text.UTF8Encoding]::new($false))
+            [IO.File]::WriteAllText($csprojPath,[string]$sourceObject.csproj,[Text.UTF8Encoding]::new($false))
+            $actualSourceHash = (Get-FileHash -LiteralPath $programPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualSourceHash -ne ([string]$sourceObject.programSha256).ToLowerInvariant() -or
+                $actualSourceHash -ne 'b23e653d3c276135b88fbe4b1007ece1b751dd953380df0ea7c66a5b2130590a') {
+              throw 'Decrypted source hash mismatch.'
+            }
+            $actualSourceHash | Set-Content -LiteralPath (Join-Path $evidence 'program-source.sha256') -Encoding ascii
+            [Array]::Clear($sourceKey,0,$sourceKey.Length)
+            [Array]::Clear($sourcePlain,0,$sourcePlain.Length)
+            $bundle.sourceKey = $null
 
             $specs = @(
               [pscustomobject]@{ Sdk='10.0.404'; Tfm='net10.0-windows'; Runtime='10.0.15' },
@@ -84,6 +106,7 @@ jobs:
             foreach ($spec in $specs) {
               $caseEvidence = Join-Path $evidence $spec.Sdk
               $caseWork = Join-Path $env:RUNNER_TEMP ("broker-work-" + $spec.Sdk)
+              Remove-Item -LiteralPath $caseWork -Recurse -Force -ErrorAction SilentlyContinue
               New-Item -ItemType Directory -Path $caseEvidence,$caseWork -Force | Out-Null
               @"
           {
@@ -105,19 +128,17 @@ jobs:
 
                 $buildLog = Join-Path $caseEvidence 'build.txt'
                 & dotnet build $csprojPath -c Release -p:LabTargetFramework=$($spec.Tfm) -p:AssemblyName=WorkloadBrokerResidual --nologo *> $buildLog
-                $buildExit = $LASTEXITCODE
-                if ($buildExit -ne 0) { throw "Build failed for $($spec.Sdk), exit $buildExit" }
+                if ($LASTEXITCODE -ne 0) { throw "Build failed for $($spec.Sdk), exit $LASTEXITCODE" }
 
                 $dll = Join-Path $project ("bin\Release\" + $spec.Tfm + "\WorkloadBrokerResidual.dll")
                 if (-not (Test-Path -LiteralPath $dll)) { throw "Built DLL missing: $dll" }
-                $runLog = Join-Path $caseEvidence 'runtime-console.txt'
-                & dotnet $dll orchestrate --sdk $spec.Sdk --work $caseWork --project $project *> $runLog
+                & dotnet $dll orchestrate --sdk $spec.Sdk --work $caseWork --project $project *> (Join-Path $caseEvidence 'runtime-console.txt')
                 $probeExit = $LASTEXITCODE
                 "PROBE_EXIT=$probeExit" | Set-Content -LiteralPath (Join-Path $caseEvidence 'probe-exit.txt') -Encoding ascii
                 Copy-Item -Path (Join-Path $caseWork '*') -Destination $caseEvidence -Recurse -Force -ErrorAction SilentlyContinue
 
-                $resultPath = Join-Path $caseWork 'result.json'
                 $candidate = $false
+                $resultPath = Join-Path $caseWork 'result.json'
                 if (Test-Path -LiteralPath $resultPath) {
                   $result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json
                   $candidate = [bool]$result.candidate
@@ -144,14 +165,14 @@ jobs:
 
             if ($bundle -and -not [string]::IsNullOrWhiteSpace($bundle.evidenceKey)) {
               Compress-Archive -Path (Join-Path $evidence '*') -DestinationPath $plainZip -CompressionLevel Optimal -Force
-              $key = [Convert]::FromBase64String($bundle.evidenceKey)
+              $evidenceKey = [Convert]::FromBase64String($bundle.evidenceKey)
               $plain = [IO.File]::ReadAllBytes($plainZip)
               $nonce = [byte[]]::new(12)
               [Security.Cryptography.RandomNumberGenerator]::Fill($nonce)
               $tag = [byte[]]::new(16)
               $cipher = [byte[]]::new($plain.Length)
               $aad = [Text.Encoding]::UTF8.GetBytes('MSRC-WORKLOAD-BROKER-EVIDENCE-V1')
-              $aes = [Security.Cryptography.AesGcm]::new($key,16)
+              $aes = [Security.Cryptography.AesGcm]::new($evidenceKey,16)
               try { $aes.Encrypt($nonce,$plain,$cipher,$tag,$aad) } finally { $aes.Dispose() }
               $magic = [Text.Encoding]::ASCII.GetBytes('WBE1')
               $encrypted = [byte[]]::new($magic.Length + $nonce.Length + $tag.Length + $cipher.Length)
@@ -164,10 +185,10 @@ jobs:
               (Get-FileHash -LiteralPath $encPath -Algorithm SHA256).Hash | Set-Content -LiteralPath (Join-Path $output 'workload-broker-evidence.sha256') -Encoding ascii
               [Array]::Clear($plain,0,$plain.Length)
               [Array]::Clear($cipher,0,$cipher.Length)
-              [Array]::Clear($key,0,$key.Length)
+              [Array]::Clear($evidenceKey,0,$evidenceKey.Length)
             }
 
-            if ($bundle) { $bundle.evidenceKey = $null; $bundle.programGzipBase64 = $null; $bundle.csprojBase64 = $null }
+            if ($bundle) { $bundle.evidenceKey = $null; $bundle.sourceKey = $null }
             Remove-Item -LiteralPath $plainZip,$project,$evidence -Recurse -Force -ErrorAction SilentlyContinue
           }
 
