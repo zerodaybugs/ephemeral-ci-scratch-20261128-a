@@ -1,0 +1,32 @@
+name: Private source checkout preflight
+run-name: Private source checkout preflight
+
+on:
+  push:
+    branches:
+      - research/private-crossrepo-preflight-20261204
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout private source repository
+        uses: actions/checkout@v4
+        with:
+          repository: zerodaybugs/fs-commands-toctou-lab
+          ref: research/workload-broker-residual-20261204-a
+          path: private-source
+          token: ${{ github.token }}
+          persist-credentials: false
+
+      - name: Verify source hash only
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $path = Join-Path $env:GITHUB_WORKSPACE 'private-source\lab\WorkloadBrokerResidual\Program.cs'
+          if (-not (Test-Path -LiteralPath $path)) { throw 'Private source not present.' }
+          Get-FileHash -LiteralPath $path -Algorithm SHA256
