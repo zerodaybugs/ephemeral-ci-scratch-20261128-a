@@ -55,10 +55,10 @@ jobs:
           $work = Join-Path $env:RUNNER_TEMP 'kernel-transfer-client'
           Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Path $work | Out-Null
-          $asset = 'kernel_0.54.0_windows_amd64.tar.gz'
-          $expected = 'f0f73d29204bfebdc6414017cac0d426d7ed46217dd0b94b62448865d69d7c5e'
+          $asset = 'kernel_0.55.0_windows_amd64.tar.gz'
+          $expected = 'cee8b58d6b3f723f6022eb31c981663ed1409df246a6492103c815473ee1bfd0'
           $archive = Join-Path $work $asset
-          Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/kernel/cli/releases/download/v0.54.0/$asset" -OutFile $archive
+          Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/kernel/cli/releases/download/v0.55.0/$asset" -OutFile $archive
           $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($actual -ne $expected) { throw "Kernel CLI hash mismatch: $actual" }
           tar.exe -xzf $archive -C $work
