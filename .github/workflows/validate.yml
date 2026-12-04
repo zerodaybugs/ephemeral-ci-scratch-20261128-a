@@ -2,6 +2,10 @@ name: Generic platform validation
 run-name: Generic platform validation
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/validate.yml
   workflow_dispatch:
 
 permissions:
@@ -10,83 +14,92 @@ permissions:
 
 jobs:
   validate:
-    runs-on: macos-latest
-    timeout-minutes: 35
+    name: ${{ matrix.sdk }} / ${{ matrix.tfm }}
+    runs-on: windows-2022
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: net10
+            sdk: 10.0.404
+            tfm: net10.0
+            runtime: 10.0.15
+          - lane: net11
+            sdk: 11.0.100
+            tfm: net11.0
+            runtime: 11.0.0
     env:
       KERNEL_FEDERATION_RULE_ID: wifr_zt1holkj61gsumuovah6ehdu
       KERNEL_IDENTITY_TOKEN_SOURCE: github_actions
       KERNEL_IDENTITY_TOKEN_AUDIENCE: https://auth.onkernel.com
       KERNEL_PROJECT_ID: lw6t69caxfwmc0vkhppzea2t
-      KERNEL_BROWSER_ID: npzxh5uxa4d5emtevhyzukdm
-      INPUT_SHA256: ae47712b593fe4e9bd0c18e59d21d183296d4243ba9add9ecfda5347454810c3
+      KERNEL_BROWSER_ID: uvcoa0jdwe3gpjex3x20p7oi
+      INPUT_SHA256: 4bb829fa9848f548e3eaa20662ced9c9a5a7838c2bfc04be0ffd01af6d74e5b0
+      SDK_VERSION: ${{ matrix.sdk }}
+      TARGET_FRAMEWORK: ${{ matrix.tfm }}
+      EXPECTED_RUNTIME: ${{ matrix.runtime }}
+      LANE: ${{ matrix.lane }}
 
     steps:
+      - name: Install exact SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ matrix.sdk }}
+
       - name: Install pinned transfer client
-        shell: bash
+        shell: pwsh
         run: |
-          set -euo pipefail
-          WORK="$RUNNER_TEMP/transfer-client"
-          rm -rf "$WORK"
-          mkdir -p "$WORK/bin"
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $work = Join-Path $env:RUNNER_TEMP 'kernel-transfer-client'
+          Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $work | Out-Null
+          $asset = 'kernel_0.54.0_windows_amd64.tar.gz'
+          $expected = 'f0f73d29204bfebdc6414017cac0d426d7ed46217dd0b94b62448865d69d7c5e'
+          $archive = Join-Path $work $asset
+          Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/kernel/cli/releases/download/v0.54.0/$asset" -OutFile $archive
+          $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "Kernel CLI hash mismatch: $actual" }
+          tar.exe -xzf $archive -C $work
+          $kernel = Get-ChildItem -LiteralPath $work -Recurse -File -Filter 'kernel.exe' | Select-Object -First 1
+          if ($null -eq $kernel) { throw 'kernel.exe not found' }
+          $kernel.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & $kernel.FullName --version
 
-          case "$(uname -m)" in
-            x86_64)
-              asset="kernel_0.54.0_darwin_amd64.tar.gz"
-              expected="edddb0474f495169dfe7f2056df25d8f2c2eb6cfef206c56cd1d1b20e49932dc"
-              ;;
-            arm64)
-              asset="kernel_0.54.0_darwin_arm64.tar.gz"
-              expected="bee97e9b838015f9ce8a39fc3b27f664fea34a39499a3398d1e2414bd0baf330"
-              ;;
-            *)
-              echo "unsupported architecture" >&2
-              exit 2
-              ;;
-          esac
-
-          curl -fsSL "https://github.com/kernel/cli/releases/download/v0.54.0/$asset" -o "$WORK/$asset"
-          printf '%s  %s\n' "$expected" "$WORK/$asset" | shasum -a 256 -c -
-          tar -xzf "$WORK/$asset" -C "$WORK/bin"
-          kernel_bin="$(find "$WORK/bin" -type f -name kernel | head -1)"
-          test -n "$kernel_bin"
-          chmod 700 "$kernel_bin"
-          printf '%s\n' "$(dirname "$kernel_bin")" >> "$GITHUB_PATH"
-          "$kernel_bin" --version
-
-      - name: Execute authorized validation
-        shell: bash
+      - name: Execute authorized opaque validation
+        shell: pwsh
         run: |
-          set -euo pipefail
-          set +x
-          umask 077
-          WORK="$RUNNER_TEMP/opaque-validation"
-          rm -rf "$WORK"
-          mkdir -p "$WORK/package"
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $work = Join-Path $env:RUNNER_TEMP ("opaque-validation-" + $env:LANE)
+          Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $work | Out-Null
+          $payload = Join-Path $work 'run.ps1'
+          $log = Join-Path $work 'result.txt'
+          $remoteName = "job-result-$($env:LANE)-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT).txt"
 
-          kernel --project "$KERNEL_PROJECT_ID" browsers fs read-file "$KERNEL_BROWSER_ID" \
-            --path /tmp/job-input \
-            --output "$WORK/run.sh"
-          printf '%s  %s\n' "$INPUT_SHA256" "$WORK/run.sh" | shasum -a 256 -c -
-          chmod 700 "$WORK/run.sh"
+          kernel --project $env:KERNEL_PROJECT_ID browsers fs read-file $env:KERNEL_BROWSER_ID --path /tmp/job-input.ps1 --output $payload
+          if ($LASTEXITCODE -ne 0) { throw "KERNEL read-file failed: $LASTEXITCODE" }
+          $actual = (Get-FileHash -LiteralPath $payload -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:INPUT_SHA256) { throw "Payload hash mismatch: $actual" }
 
-          set +e
-          bash "$WORK/run.sh" > "$WORK/package/runner.log" 2>&1
-          validation_rc=$?
-          set -e
+          $rc = 0
+          try {
+            & pwsh.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $payload *> $log
+            $rc = $LASTEXITCODE
+          }
+          catch {
+            $_ | Out-String | Add-Content -LiteralPath $log -Encoding utf8
+            $rc = 99
+          }
 
-          if [ -d "$RUNNER_TEMP/evidence" ]; then
-            cp -R "$RUNNER_TEMP/evidence" "$WORK/package/evidence"
-          fi
-          printf 'validation_exit_code=%s\n' "$validation_rc" > "$WORK/package/status.txt"
-          tar -czf "$WORK/job-result.tgz" -C "$WORK/package" .
+          Set-Location $work
+          kernel --project $env:KERNEL_PROJECT_ID browsers fs delete-file $env:KERNEL_BROWSER_ID --path "/tmp/$remoteName" 2>$null
+          kernel --project $env:KERNEL_PROJECT_ID browsers fs upload $env:KERNEL_BROWSER_ID --file "result.txt:$remoteName" --dest-dir /tmp
+          if ($LASTEXITCODE -ne 0) { throw "KERNEL upload failed: $LASTEXITCODE" }
 
-          kernel --project "$KERNEL_PROJECT_ID" browsers fs delete-file "$KERNEL_BROWSER_ID" \
-            --path /tmp/job-result.tgz >/dev/null 2>&1 || true
-          kernel --project "$KERNEL_PROJECT_ID" browsers fs upload "$KERNEL_BROWSER_ID" \
-            --file "$WORK/job-result.tgz:job-result.tgz" \
-            --dest-dir /tmp
-
-          printf 'authorized_validation_completed=true\n'
-          printf 'validation_exit_code=%s\n' "$validation_rc"
-          rm -rf "$WORK"
-          exit "$validation_rc"
+          Write-Host "OPAQUE_RESULT_PATH=/tmp/$remoteName"
+          Write-Host "VALIDATION_EXIT_CODE=$rc"
+          Remove-Item -LiteralPath $payload,$log -Force -ErrorAction SilentlyContinue
+          exit $rc
