@@ -104,7 +104,9 @@ jobs:
             if ($ipBAdded) { Remove-NetIPAddress -InterfaceIndex $ifB -IPAddress $addr -Confirm:$false -ErrorAction SilentlyContinue }
             if ($createdA) { Remove-VMSwitch -Name $switchA -Force -ErrorAction SilentlyContinue }
             if ($createdB) { Remove-VMSwitch -Name $switchB -Force -ErrorAction SilentlyContinue }
-            $result.cleanup = -not (Get-VMSwitch -Name $switchA,$switchB -ErrorAction SilentlyContinue)
+            $remainingA = Get-VMSwitch -Name $switchA -ErrorAction SilentlyContinue
+            $remainingB = Get-VMSwitch -Name $switchB -ErrorAction SilentlyContinue
+            $result.cleanup = -not ($remainingA -or $remainingB)
           }
           $result | ConvertTo-Json -Depth 8 | Set-Content receipt/topology.json
           Get-NetAdapter -IncludeHidden | Format-Table -AutoSize | Out-File receipt/post-adapters.txt
