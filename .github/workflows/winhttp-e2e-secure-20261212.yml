@@ -37,7 +37,7 @@ jobs:
         shell: pwsh
         env:
           SOURCE_ENDPOINT: https://sb-518453fkya1l.vercel.run/source
-          EXPECTED_SOURCE_SHA256: 796fb606eeee77aef092dd53d37c37d95ee3f379a1ac9225c5b9aa69eb2b8ac7
+          EXPECTED_SOURCE_SHA256: 99fa2abcbd4e2d8357793f6dacaef7ca21891395ad9eb8c72a375710390a3c55
           OIDC_AUDIENCE: zdb-winhttp-DodhjuPotB32bTTqPozaxAYMUplzcEuO0H7eC9G4e94
         run: |
           $ErrorActionPreference = 'Stop'
