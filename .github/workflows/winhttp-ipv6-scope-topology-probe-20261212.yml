@@ -39,6 +39,7 @@ jobs:
             createSwitchA = $false
             createSwitchB = $false
             sameAddressOnTwoInterfaces = $false
+            addressesPreferred = $false
             bindSameAddressSamePort = $false
             routeToA = $false
             routeToB = $false
@@ -60,11 +61,25 @@ jobs:
             $result.adapterA = $adapterA.InterfaceDescription
             $result.adapterB = $adapterB.InterfaceDescription
 
+            Set-NetIPInterface -InterfaceIndex $ifA -AddressFamily IPv6 -DadTransmits 0 -ErrorAction Stop
+            Set-NetIPInterface -InterfaceIndex $ifB -AddressFamily IPv6 -DadTransmits 0 -ErrorAction Stop
             New-NetIPAddress -InterfaceIndex $ifA -IPAddress $addr -PrefixLength 64 -AddressFamily IPv6 -SkipAsSource $true -ErrorAction Stop | Out-Null
             $ipAAdded = $true
             New-NetIPAddress -InterfaceIndex $ifB -IPAddress $addr -PrefixLength 64 -AddressFamily IPv6 -SkipAsSource $true -ErrorAction Stop | Out-Null
             $ipBAdded = $true
             $result.sameAddressOnTwoInterfaces = $true
+
+            for ($i = 0; $i -lt 40; $i++) {
+              $ipObjA = Get-NetIPAddress -InterfaceIndex $ifA -IPAddress $addr -AddressFamily IPv6 -ErrorAction Stop
+              $ipObjB = Get-NetIPAddress -InterfaceIndex $ifB -IPAddress $addr -AddressFamily IPv6 -ErrorAction Stop
+              if ($ipObjA.AddressState -eq 'Preferred' -and $ipObjB.AddressState -eq 'Preferred') { break }
+              Start-Sleep -Milliseconds 250
+            }
+            $result.addressStateA = [string]$ipObjA.AddressState
+            $result.addressStateB = [string]$ipObjB.AddressState
+            $result.addressesPreferred = ($ipObjA.AddressState -eq 'Preferred' -and $ipObjB.AddressState -eq 'Preferred')
+            Get-NetIPAddress -InterfaceIndex $ifA,$ifB -AddressFamily IPv6 | Sort-Object InterfaceIndex,IPAddress | ConvertTo-Json -Depth 5 | Set-Content receipt/prebind-addresses.json
+            if (-not $result.addressesPreferred) { throw 'Scoped addresses did not reach Preferred state.' }
 
             $scopedA = [System.Net.IPAddress]::Parse("$addr%$ifA")
             $scopedB = [System.Net.IPAddress]::Parse("$addr%$ifB")
@@ -112,7 +127,7 @@ jobs:
           Get-NetAdapter -IncludeHidden | Format-Table -AutoSize | Out-File receipt/post-adapters.txt
           Get-NetIPAddress -AddressFamily IPv6 | Sort-Object InterfaceIndex,IPAddress | Format-Table -AutoSize | Out-File receipt/post-ipv6.txt
           Get-Content receipt/topology.json
-          if (-not ($result.createSwitchA -and $result.createSwitchB -and $result.sameAddressOnTwoInterfaces -and $result.bindSameAddressSamePort -and $result.routeToA -and $result.routeToB -and $result.cleanup)) { exit 1 }
+          if (-not ($result.createSwitchA -and $result.createSwitchB -and $result.sameAddressOnTwoInterfaces -and $result.addressesPreferred -and $result.bindSameAddressSamePort -and $result.routeToA -and $result.routeToB -and $result.cleanup)) { exit 1 }
 
       - name: Upload receipt
         if: always()
