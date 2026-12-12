@@ -69,28 +69,35 @@ jobs:
             $ipBAdded = $true
             $result.sameAddressOnTwoInterfaces = $true
 
+            function Get-ProbeAddress([int]$ifIndex, [string]$numeric) {
+              return Get-NetIPAddress -InterfaceIndex $ifIndex -AddressFamily IPv6 -ErrorAction Stop |
+                Where-Object { (($_.IPAddress -split '%')[0]) -eq $numeric } |
+                Select-Object -First 1
+            }
             for ($i = 0; $i -lt 40; $i++) {
-              $ipObjA = Get-NetIPAddress -InterfaceIndex $ifA -IPAddress $addr -AddressFamily IPv6 -ErrorAction Stop
-              $ipObjB = Get-NetIPAddress -InterfaceIndex $ifB -IPAddress $addr -AddressFamily IPv6 -ErrorAction Stop
-              if ($ipObjA.AddressState -eq 'Preferred' -and $ipObjB.AddressState -eq 'Preferred') { break }
+              $ipObjA = Get-ProbeAddress $ifA $addr
+              $ipObjB = Get-ProbeAddress $ifB $addr
+              if ($ipObjA -and $ipObjB -and $ipObjA.AddressState -eq 'Preferred' -and $ipObjB.AddressState -eq 'Preferred') { break }
               Start-Sleep -Milliseconds 250
             }
-            $result.addressStateA = [string]$ipObjA.AddressState
-            $result.addressStateB = [string]$ipObjB.AddressState
-            $result.addressesPreferred = ($ipObjA.AddressState -eq 'Preferred' -and $ipObjB.AddressState -eq 'Preferred')
-            Get-NetIPAddress -InterfaceIndex $ifA,$ifB -AddressFamily IPv6 | Sort-Object InterfaceIndex,IPAddress | ConvertTo-Json -Depth 5 | Set-Content receipt/prebind-addresses.json
+            $result.addressObjectA = if ($ipObjA) { [string]$ipObjA.IPAddress } else { $null }
+            $result.addressObjectB = if ($ipObjB) { [string]$ipObjB.IPAddress } else { $null }
+            $result.addressStateA = if ($ipObjA) { [string]$ipObjA.AddressState } else { 'Missing' }
+            $result.addressStateB = if ($ipObjB) { [string]$ipObjB.AddressState } else { 'Missing' }
+            $result.addressesPreferred = ($ipObjA -and $ipObjB -and $ipObjA.AddressState -eq 'Preferred' -and $ipObjB.AddressState -eq 'Preferred')
+            @(Get-NetIPAddress -InterfaceIndex $ifA -AddressFamily IPv6; Get-NetIPAddress -InterfaceIndex $ifB -AddressFamily IPv6) | Sort-Object InterfaceIndex,IPAddress | ConvertTo-Json -Depth 5 | Set-Content receipt/prebind-addresses.json
             if (-not $result.addressesPreferred) { throw 'Scoped addresses did not reach Preferred state.' }
 
-            $scopedA = [System.Net.IPAddress]::Parse("$addr%$ifA")
-            $scopedB = [System.Net.IPAddress]::Parse("$addr%$ifB")
+            $scopedA = [System.Net.IPAddress]::Parse([string]$ipObjA.IPAddress)
+            $scopedB = [System.Net.IPAddress]::Parse([string]$ipObjB.IPAddress)
             $listenerA = [System.Net.Sockets.TcpListener]::new($scopedA, 0)
             $listenerA.Start()
             $port = ([System.Net.IPEndPoint]$listenerA.LocalEndpoint).Port
             $listenerB = [System.Net.Sockets.TcpListener]::new($scopedB, $port)
             $listenerB.Start()
             $result.port = $port
-            $result.endpointA = "[$addr%$ifA]:$port"
-            $result.endpointB = "[$addr%$ifB]:$port"
+            $result.endpointA = "[$($ipObjA.IPAddress)]:$port"
+            $result.endpointB = "[$($ipObjB.IPAddress)]:$port"
             $result.bindSameAddressSamePort = $true
 
             function Invoke-ScopedRoundTrip([System.Net.Sockets.TcpListener]$listener, [System.Net.IPAddress]$target, [int]$port, [string]$marker) {
