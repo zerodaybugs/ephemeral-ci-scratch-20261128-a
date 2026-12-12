@@ -1,0 +1,106 @@
+name: WinHTTP scoped IPv6 URI identity probe 2026-12-12
+
+on:
+  push:
+    branches:
+      - infra/winhttp-capability-20261212
+    paths:
+      - .github/workflows/winhttp-uri-scope-probe-20261212.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  uri:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sdk: 10.0.405
+            tfm: net10.0
+          - sdk: 11.0.101
+            tfm: net11.0
+    steps:
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: ${{ matrix.sdk }}
+      - name: Build and run URI probe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force src,receipt | Out-Null
+          @"
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>Exe</OutputType>
+              <TargetFramework>${{ matrix.tfm }}</TargetFramework>
+              <ImplicitUsings>enable</ImplicitUsings>
+              <Nullable>enable</Nullable>
+            </PropertyGroup>
+          </Project>
+          "@ | Set-Content src/Probe.csproj
+          @'
+          using System.Net;
+          using System.Text.Json;
+          var inputs = new[]
+          {
+              "https://[fe80::7a7a:1212%2521]:49998/",
+              "https://[fe80::7a7a:1212%2527]:49998/",
+              "https://[fe80::7a7a:1212%21]:49998/",
+              "https://[fe80::7a7a:1212%27]:49998/"
+          };
+          var rows = new List<object>();
+          foreach (var s in inputs)
+          {
+              try
+              {
+                  var u = new Uri(s);
+                  rows.Add(new
+                  {
+                      input = s,
+                      absoluteUri = u.AbsoluteUri,
+                      host = u.Host,
+                      dnsSafeHost = u.DnsSafeHost,
+                      idnHost = u.IdnHost,
+                      authority = u.Authority,
+                      port = u.Port,
+                      hostNameType = u.HostNameType.ToString(),
+                      leftPart = u.GetLeftPart(UriPartial.Authority)
+                  });
+              }
+              catch (Exception ex)
+              {
+                  rows.Add(new { input = s, error = ex.ToString() });
+              }
+          }
+          var a = new Uri(inputs[0]);
+          var b = new Uri(inputs[1]);
+          var cache = new CredentialCache();
+          var cred = new NetworkCredential("scope-user", "scope-pass");
+          cache.Add(a, "Basic", cred);
+          var match = cache.GetCredential(b, "Basic");
+          var result = new
+          {
+              utc = DateTime.UtcNow.ToString("O"),
+              runtime = Environment.Version.ToString(),
+              os = Environment.OSVersion.VersionString,
+              rows,
+              uriEquals = a.Equals(b),
+              hostEqualsOrdinal = string.Equals(a.Host, b.Host, StringComparison.Ordinal),
+              hostEqualsOrdinalIgnoreCase = string.Equals(a.Host, b.Host, StringComparison.OrdinalIgnoreCase),
+              credentialCacheCrossScopeMatch = match is not null,
+              matchedUser = match?.UserName
+          };
+          Console.WriteLine(JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }));
+          File.WriteAllText("receipt/result.json", JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }) + Environment.NewLine);
+          '@ | Set-Content src/Program.cs
+          dotnet run --project src/Probe.csproj -c Release --nologo
+          dotnet --info | Out-File receipt/dotnet-info.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uri-scope-${{ matrix.sdk }}-${{ github.run_id }}
+          path: receipt
+          retention-days: 1
