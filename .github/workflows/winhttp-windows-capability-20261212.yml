@@ -1,0 +1,51 @@
+name: WinHTTP Windows capability probe 2026-12-12
+
+on:
+  push:
+    branches:
+      - infra/winhttp-capability-20261212
+    paths:
+      - .github/workflows/winhttp-windows-capability-20261212.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - name: Collect non-sensitive capability receipt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Force receipt | Out-Null
+          [pscustomobject]@{
+            utc = [DateTime]::UtcNow.ToString('O')
+            runner = $env:RUNNER_NAME
+            image = $env:ImageOS
+            os = [Environment]::OSVersion.VersionString
+            process64 = [Environment]::Is64BitProcess
+            user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+            elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          } | ConvertTo-Json -Depth 4 | Set-Content receipt/summary.json
+
+          whoami /all 2>&1 | Out-File receipt/whoami-all.txt
+          systeminfo 2>&1 | Out-File receipt/systeminfo.txt
+          Get-ComputerInfo -Property HyperVRequirement* 2>&1 | Format-List | Out-File receipt/hyperv-requirements.txt
+          Get-Command New-VMSwitch,New-VM,Add-VMNetworkAdapter,New-NetIPAddress,New-NetRoute -ErrorAction SilentlyContinue 2>&1 | Format-List * | Out-File receipt/commands.txt
+          Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All 2>&1 | Format-List * | Out-File receipt/hyperv-feature.txt
+          Get-NetAdapter -IncludeHidden 2>&1 | Format-Table -AutoSize | Out-File receipt/net-adapters.txt
+          Get-NetIPInterface -AddressFamily IPv6 2>&1 | Sort-Object InterfaceIndex | Format-Table -AutoSize | Out-File receipt/ipv6-interfaces.txt
+          Get-NetIPAddress -AddressFamily IPv6 2>&1 | Sort-Object InterfaceIndex,IPAddress | Format-Table -AutoSize | Out-File receipt/ipv6-addresses.txt
+          route print -6 2>&1 | Out-File receipt/route6.txt
+          dotnet --info 2>&1 | Out-File receipt/dotnet-info.txt
+
+      - name: Upload receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: winhttp-windows-capability-${{ github.run_id }}
+          path: receipt
+          if-no-files-found: error
+          retention-days: 1
