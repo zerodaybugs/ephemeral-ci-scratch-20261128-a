@@ -1,0 +1,140 @@
+name: Temporary MVC XML validation residual matrix 20261215
+
+on:
+  push:
+    branches:
+      - research/mvc-xml-residual-20261215
+    paths:
+      - .github/workflows/tmp-mvc-xml-residual-20261215.yml
+
+permissions:
+  contents: read
+
+jobs:
+  matrix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: regression-net10-10.0.15
+            sdk: 10.0.404
+            tfm: net10.0
+            expected_runtime: 10.0.15
+          - label: current-net10-10.0.16
+            sdk: 10.0.405
+            tfm: net10.0
+            expected_runtime: 10.0.16
+          - label: regression-net11-11.0.0
+            sdk: 11.0.100
+            tfm: net11.0
+            expected_runtime: 11.0.0
+          - label: current-net11-11.0.1
+            sdk: 11.0.101
+            tfm: net11.0
+            expected_runtime: 11.0.1
+
+    steps:
+      - name: Checkout exact research branch
+        uses: actions/checkout@v4
+        with:
+          ref: research/mvc-xml-residual-20261215
+
+      - name: Install exact SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ matrix.sdk }}
+
+      - name: Record environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="evidence/${{ matrix.label }}"
+          mkdir -p "$out"
+          git rev-parse HEAD | tee "$out/research-commit.txt"
+          dotnet --info | tee "$out/dotnet-info.txt"
+          uname -a | tee "$out/uname.txt"
+          cat /etc/os-release | tee "$out/os-release.txt"
+          printf '{"label":"%s","sdk":"%s","tfm":"%s","expectedRuntime":"%s","runnerImage":"%s","triggerSha":"%s"}\n' \
+            '${{ matrix.label }}' '${{ matrix.sdk }}' '${{ matrix.tfm }}' '${{ matrix.expected_runtime }}' '${{ runner.os }}' '${{ github.sha }}' \
+            > "$out/matrix.json"
+
+      - name: Restore and strict build
+        shell: bash
+        run: |
+          set -euo pipefail
+          project='research/mvc-xml-residual-20261215/MvcXmlResidualLab.csproj'
+          dotnet restore "$project" -p:TargetFramework=${{ matrix.tfm }} --force --disable-parallel -v:minimal
+          dotnet build "$project" -c Release -p:TargetFramework=${{ matrix.tfm }} --no-restore -v:minimal \
+            | tee "evidence/${{ matrix.label }}/build.txt"
+
+      - name: Execute metadata and graph matrix
+        shell: bash
+        run: |
+          set -u
+          out="evidence/${{ matrix.label }}"
+          dll="research/mvc-xml-residual-20261215/bin/Release/${{ matrix.tfm }}/MvcXmlResidualLab.dll"
+          export DOTNET_ROLL_FORWARD=Disable
+          export DOTNET_ROLL_FORWARD_TO_PRERELEASE=0
+          export COMPlus_DbgEnableMiniDump=0
+          export DOTNET_EnableDiagnostics=0
+
+          for formatter in serializer datacontract; do
+            dotnet "$dll" catalog "$formatter" > "$out/catalog-$formatter.json" 2> "$out/catalog-$formatter.stderr.txt"
+            printf '%s\n' "$?" > "$out/catalog-$formatter.exit.txt"
+          done
+
+          dotnet "$dll" list > "$out/scenarios.txt"
+          while IFS= read -r scenario; do
+            [ -n "$scenario" ] || continue
+            for formatter in serializer datacontract; do
+              prefix="$out/${formatter}__${scenario}"
+              timeout --signal=KILL 45s dotnet "$dll" scenario "$formatter" "$scenario" 3000 \
+                > "$prefix.json" 2> "$prefix.stderr.txt"
+              rc=$?
+              printf '%s\n' "$rc" > "$prefix.exit.txt"
+            done
+          done < "$out/scenarios.txt"
+          exit 0
+
+      - name: Build machine-readable summary
+        if: always()
+        shell: python
+        run: |
+          import hashlib, json, pathlib
+          root = pathlib.Path('evidence/${{ matrix.label }}')
+          root.mkdir(parents=True, exist_ok=True)
+          rows=[]
+          for p in sorted(root.glob('*__*.json')):
+              exit_file=p.with_suffix('.exit.txt')
+              stderr_file=p.with_suffix('.stderr.txt')
+              try:
+                  data=json.loads(p.read_text())
+              except Exception as e:
+                  data={'kind':'unparsed','parseError':repr(e),'raw':p.read_text(errors='replace')[:4000]}
+              data['file']=p.name
+              data['exitCode']=int(exit_file.read_text().strip()) if exit_file.exists() else None
+              data['stderr']=stderr_file.read_text(errors='replace')[:4000] if stderr_file.exists() else ''
+              rows.append(data)
+          catalogs={}
+          for p in sorted(root.glob('catalog-*.json')):
+              try: catalogs[p.stem]=json.loads(p.read_text())
+              except Exception as e: catalogs[p.stem]={'parseError':repr(e),'raw':p.read_text(errors='replace')[:4000]}
+          summary={'label':'${{ matrix.label }}','rows':rows,'catalogs':catalogs}
+          (root/'SUMMARY.json').write_text(json.dumps(summary,indent=2,sort_keys=True))
+          with (root/'SHA256SUMS.txt').open('w') as f:
+              for p in sorted(x for x in root.rglob('*') if x.is_file() and x.name!='SHA256SUMS.txt'):
+                  f.write(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.relative_to(root).as_posix()+'\n')
+          failures=[r for r in rows if r.get('exitCode') not in (0,)]
+          (root/'FAILURE_INDEX.json').write_text(json.dumps(failures,indent=2,sort_keys=True))
+          print(json.dumps({'rowCount':len(rows),'nonzeroCount':len(failures)},indent=2))
+
+      - name: Upload immutable evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mvc-xml-residual-${{ matrix.label }}
+          path: evidence/${{ matrix.label }}/
+          if-no-files-found: error
+          retention-days: 7
