@@ -1,0 +1,128 @@
+name: socket-state-current-ga
+
+on:
+  push:
+    branches:
+      - lab/cve-2026-133293-current-ga
+    paths:
+      - 'research/socket-state-current-ga/**'
+      - '.github/workflows/socket-state-current-ga.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  current-ga:
+    name: current-${{ matrix.sdk }}
+    runs-on: windows-2022
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sdk: 10.0.405
+            tfm: net10.0
+          - sdk: 11.0.101
+            tfm: net11.0
+    env:
+      SDK_VERSION: ${{ matrix.sdk }}
+      PROBE_TFM: ${{ matrix.tfm }}
+      DOTNET_MULTILEVEL_LOOKUP: '0'
+      DOTNET_ROLL_FORWARD: Disable
+      DOTNET_NOLOGO: '1'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install exact SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP ("dotnet-" + $env:SDK_VERSION)
+          $script = Join-Path $env:RUNNER_TEMP 'dotnet-install.ps1'
+          Invoke-WebRequest 'https://dot.net/v1/dotnet-install.ps1' -OutFile $script
+          & $script -Version $env:SDK_VERSION -InstallDir $dir -NoPath
+          if ($LASTEXITCODE -ne 0) { throw "dotnet-install failed" }
+          $dir | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+          "DOTNET_ROOT=$dir" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build exact-target probe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $project = Join-Path $env:GITHUB_WORKSPACE 'research/socket-state-current-ga/Cve133293Probe.csproj'
+          dotnet --info
+          dotnet restore $project -p:ProbeTfm=$env:PROBE_TFM
+          dotnet build $project -c Release -p:ProbeTfm=$env:PROBE_TFM --no-restore
+
+      - name: Run isolated matrix without publishing plaintext output
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP ("socket-state-" + $env:SDK_VERSION)
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          dotnet --info | Out-File (Join-Path $out 'dotnet-info.txt') -Encoding utf8
+          dotnet --list-sdks | Out-File (Join-Path $out 'dotnet-sdks.txt') -Encoding utf8
+          dotnet --list-runtimes | Out-File (Join-Path $out 'dotnet-runtimes.txt') -Encoding utf8
+          Get-ComputerInfo | Select-Object WindowsProductName, WindowsVersion, OsBuildNumber, OsArchitecture | ConvertTo-Json | Set-Content (Join-Path $out 'windows-identity.json')
+          $dll = Join-Path $env:GITHUB_WORKSPACE ("research/socket-state-current-ga/bin/Release/" + $env:PROBE_TFM + "/Cve133293Probe.dll")
+          Push-Location $out
+          try {
+            & dotnet $dll matrix 30 10 *> 'probe-console.log'
+            Set-Content 'probe-exit.txt' $LASTEXITCODE
+            if (-not (Test-Path 'results.json')) { throw 'results.json missing' }
+            $parsed = Get-Content 'results.json' -Raw | ConvertFrom-Json
+            if ($null -eq $parsed.decisive.currentRuntimeAffected) { throw 'invalid result schema' }
+            Get-FileHash $dll -Algorithm SHA256 | Select-Object Algorithm, Hash, Path | ConvertTo-Json | Set-Content 'probe-dll-sha256.json'
+          }
+          finally { Pop-Location }
+
+      - name: Encrypt evidence for offline review
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP ("socket-state-" + $env:SDK_VERSION)
+          $plainZip = Join-Path $env:RUNNER_TEMP ("socket-state-" + $env:SDK_VERSION + '.zip')
+          Compress-Archive -Path (Join-Path $out '*') -DestinationPath $plainZip -CompressionLevel Optimal -Force
+          $plain = [System.IO.File]::ReadAllBytes($plainZip)
+          $key = [System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
+          $nonce = [System.Security.Cryptography.RandomNumberGenerator]::GetBytes(12)
+          $cipher = [byte[]]::new($plain.Length)
+          $tag = [byte[]]::new(16)
+          $aes = [System.Security.Cryptography.AesGcm]::new($key, 16)
+          try { $aes.Encrypt($nonce, $plain, $cipher, $tag, $null) } finally { $aes.Dispose() }
+          $pem = Get-Content (Join-Path $env:GITHUB_WORKSPACE 'research/socket-state-current-ga/public.pem') -Raw
+          $rsa = [System.Security.Cryptography.RSA]::Create()
+          try {
+            $rsa.ImportFromPem($pem)
+            $wrappedKey = $rsa.Encrypt($key, [System.Security.Cryptography.RSAEncryptionPadding]::OaepSHA256)
+          }
+          finally { $rsa.Dispose() }
+          $enc = Join-Path $env:RUNNER_TEMP ("encrypted-" + $env:SDK_VERSION)
+          New-Item -ItemType Directory -Force -Path $enc | Out-Null
+          [System.IO.File]::WriteAllBytes((Join-Path $enc 'payload.bin'), $cipher)
+          [System.IO.File]::WriteAllBytes((Join-Path $enc 'key.bin'), $wrappedKey)
+          [System.IO.File]::WriteAllBytes((Join-Path $enc 'nonce.bin'), $nonce)
+          [System.IO.File]::WriteAllBytes((Join-Path $enc 'tag.bin'), $tag)
+          $manifest = [ordered]@{
+            format = 'RSA-OAEP-SHA256+A256GCM'
+            sdk = $env:SDK_VERSION
+            tfm = $env:PROBE_TFM
+            generatedUtc = [DateTimeOffset]::UtcNow.ToString('O')
+            publicKeySha256 = (Get-FileHash (Join-Path $env:GITHUB_WORKSPACE 'research/socket-state-current-ga/public.pem') -Algorithm SHA256).Hash.ToLowerInvariant()
+            payloadSha256 = (Get-FileHash (Join-Path $enc 'payload.bin') -Algorithm SHA256).Hash.ToLowerInvariant()
+            wrappedKeySha256 = (Get-FileHash (Join-Path $enc 'key.bin') -Algorithm SHA256).Hash.ToLowerInvariant()
+          }
+          $manifest | ConvertTo-Json | Set-Content (Join-Path $enc 'manifest.json') -Encoding utf8
+          Remove-Item $plainZip -Force
+          Remove-Item $out -Recurse -Force
+
+      - name: Upload encrypted evidence only
+        uses: actions/upload-artifact@v4
+        with:
+          name: socket-state-${{ matrix.sdk }}-encrypted
+          path: ${{ runner.temp }}/encrypted-${{ matrix.sdk }}/
+          if-no-files-found: error
+          retention-days: 1
