@@ -46,6 +46,23 @@ jobs:
         with:
           dotnet-version: ${{ matrix.sdk }}
 
+      - name: Pin and assert exact SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > global.json <<'JSON'
+          {
+            "sdk": {
+              "version": "${{ matrix.sdk }}",
+              "rollForward": "disable",
+              "allowPrerelease": false
+            }
+          }
+          JSON
+          actual_sdk="$(dotnet --version)"
+          printf 'expected_sdk=%s\nactual_sdk=%s\n' '${{ matrix.sdk }}' "$actual_sdk"
+          test "$actual_sdk" = '${{ matrix.sdk }}'
+
       - name: Record environment
         shell: bash
         run: |
@@ -53,7 +70,11 @@ jobs:
           out="evidence/${{ matrix.label }}"
           mkdir -p "$out"
           git rev-parse HEAD | tee "$out/research-commit.txt"
+          cp global.json "$out/global.json"
+          dotnet --version | tee "$out/dotnet-version.txt"
           dotnet --info | tee "$out/dotnet-info.txt"
+          dotnet --list-sdks | tee "$out/dotnet-list-sdks.txt"
+          dotnet --list-runtimes | tee "$out/dotnet-list-runtimes.txt"
           uname -a | tee "$out/uname.txt"
           cat /etc/os-release | tee "$out/os-release.txt"
           printf '{"label":"%s","sdk":"%s","tfm":"%s","expectedRuntime":"%s","runnerImage":"%s","triggerSha":"%s"}\n' \
@@ -75,7 +96,8 @@ jobs:
           set -u
           out="evidence/${{ matrix.label }}"
           dll="research/mvc-xml-residual-20261215/bin/Release/${{ matrix.tfm }}/MvcXmlResidualLab.dll"
-          export DOTNET_ROLL_FORWARD=Disable
+          export DOTNET_MULTILEVEL_LOOKUP=0
+          export DOTNET_ROLL_FORWARD=LatestPatch
           export DOTNET_ROLL_FORWARD_TO_PRERELEASE=0
           export COMPlus_DbgEnableMiniDump=0
           export DOTNET_EnableDiagnostics=0
@@ -84,6 +106,19 @@ jobs:
             dotnet "$dll" catalog "$formatter" > "$out/catalog-$formatter.json" 2> "$out/catalog-$formatter.stderr.txt"
             printf '%s\n' "$?" > "$out/catalog-$formatter.exit.txt"
           done
+
+          python3 - <<'PY'
+          import json, pathlib
+          root = pathlib.Path('evidence/${{ matrix.label }}')
+          expected = '${{ matrix.expected_runtime }}'
+          observed = {}
+          for formatter in ('serializer', 'datacontract'):
+              data = json.loads((root / f'catalog-{formatter}.json').read_text())
+              observed[formatter] = data['runtime']
+              if data['runtime'] != expected:
+                  raise SystemExit(f'Runtime gate failed for {formatter}: expected {expected}, observed {data["runtime"]}')
+          (root / 'RUNTIME_GATE.json').write_text(json.dumps({'expected': expected, 'observed': observed, 'result': 'PASS'}, indent=2, sort_keys=True))
+          PY
 
           dotnet "$dll" list > "$out/scenarios.txt"
           while IFS= read -r scenario; do
