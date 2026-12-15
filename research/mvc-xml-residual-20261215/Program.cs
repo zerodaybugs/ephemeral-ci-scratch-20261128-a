@@ -148,7 +148,7 @@ internal static class Program
             };
         }).ToArray();
 
-        var metadataRows = types.Select(type =>
+        object[] metadataRows = types.Select<Type, object>(type =>
         {
             try
             {
