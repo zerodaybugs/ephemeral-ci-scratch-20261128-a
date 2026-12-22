@@ -1,4 +1,4 @@
-name: One-shot encrypted Windows runtime validation r1
+name: One-shot encrypted Windows runtime validation r2
 
 on:
   push:
@@ -14,8 +14,8 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 60
     env:
-      EXCHANGE_ID: opaque-win-runtime-20261222-r1
-      PAYLOAD_AUTH_SHA256: 56beb6d490f030ab0885fba105222be163d761adff87a23ca89bec98b8ec3d47
+      EXCHANGE_ID: opaque-win-tar-case-20261222-r2
+      PAYLOAD_AUTH_SHA256: cb1be7fe4c4fdab07b45a9c0f563ba168b66f566d138e1fa72dd200f3b66cd75
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -144,7 +144,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: opaque-win-runtime-results-r1
+          name: opaque-win-runtime-results-r2
           path: ${{ runner.temp }}/encrypted-results/
           if-no-files-found: error
           retention-days: 1
